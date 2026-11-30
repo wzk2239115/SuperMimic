@@ -27,7 +27,7 @@ from supermimic.simulator import (
   torque_speed_limits,
   torque_speed_parameters,
 )
-from supermimic.train import TrainCfg, select_motions
+from supermimic.train import TrainCfg, _sample_reset_frames, select_motions, train
 
 
 @pytest.fixture
@@ -739,6 +739,42 @@ def test_return_sampler_uses_valid_one_second_bins():
   assert sampler.bin_ids(
     torch.tensor([0, 1, 1]), torch.tensor([0, 50, 118])
   ).tolist() == [0, 2, 3]
+
+
+def test_reset_start_mixture_preserves_legacy_rng_and_samples_frame_zero():
+  sampler = ReturnResetSampler(torch.tensor([100, 1000]), 0.02)
+  with torch.random.fork_rng(devices=[]):
+    torch.manual_seed(42)
+    legacy_clips, legacy_frames, _ = sampler.sample(2000)
+    legacy_rng = torch.get_rng_state()
+    torch.manual_seed(42)
+    clips, frames = _sample_reset_frames(sampler, 2000, 0.0)
+    assert torch.equal(clips, legacy_clips)
+    assert torch.equal(frames, legacy_frames)
+    assert torch.equal(torch.get_rng_state(), legacy_rng)
+
+    for probability in (0.5, 1.0):
+      clips, frames = _sample_reset_frames(sampler, 2000, probability)
+      exact_start = frames == 0
+      assert exact_start.float().mean().item() == pytest.approx(probability, abs=0.04)
+      assert clips[exact_start].float().mean().item() == pytest.approx(0.5, abs=0.06)
+      assert ((frames >= 0) & (frames < sampler.lengths[clips] - 1)).all()
+
+
+@pytest.mark.parametrize("probability", [-0.1, 1.1, float("nan"), float("inf")])
+def test_train_rejects_invalid_reset_start_probability(
+  tmp_path: Path, probability: float
+):
+  cfg = TrainCfg(
+    robot_xml=tmp_path / "robot.xml",
+    motion_dir=tmp_path,
+    output_dir=tmp_path / "run",
+    device="cpu",
+    reset_start_probability=probability,
+  )
+  with pytest.raises(ValueError, match="Reset start probability"):
+    train(cfg)
+  assert not cfg.output_dir.exists()
 
 
 def test_reset_sampler_normalizes_by_attainable_return():

@@ -246,3 +246,26 @@ uv build
 
 其他导入、评测和参数入口见 `uv run --no-sync supermimic --help`。
 代码采用 [MIT License](LICENSE)，依赖与来源见 [THIRD_PARTY.md](THIRD_PARTY.md)。
+
+## Q1 起身训练短测（A6000 × 8）
+
+从仓库已有的 50 Hz LaFAN 轨迹取三段起身窗口。准备脚本用 MuJoCo 计算静态地面距离，并抬高穿地帧的根部。参考目录的 `report.json` 记录原始帧号和抬高量。此处理只修正静态地面穿透，片段只用于验证训练链路。
+
+在这个分支自己的工作树根目录执行，`PY` 指向服务器原有的训练环境：
+
+```bash
+PY=/home/jovyan/h800fast/wangzekai/SuperMimic-a6000/.venv-a6000/bin/python
+export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONDONTWRITEBYTECODE=1
+REF=logs/q1-recovery-smoke-references
+test -f "$REF/report.json" || "$PY" tools/prepare_q1_recovery_smoke.py
+OUT="logs/q1-recovery-smoke-$(date +%Y%m%d-%H%M%S)"
+"$PY" -m supermimic launch --config configs/a6000-8gpu-recovery-smoke.toml \
+  --gpus 8 --output-dir "$OUT"
+```
+
+预设做最多 12 次更新。启动后，部分环境从参考片段第 0 帧重置，其余仍用原有课程采样。短测的输出是日志、参考生成报告和 checkpoint。
+
+同一分支的 `supermimic motion-tokenizer train|encode|decode` 提供 UniAct 风格的离线
+Q1 FSQ 编解码，用于比较原轨迹和解码参考。在线按实测姿态选择 token 与多倒地姿态的
+恢复训练需要后续实验。

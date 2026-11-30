@@ -23,6 +23,7 @@ COMMANDS = {
   "reshard": ("reshard", "main", "Expand a complete checkpoint's rank count"),
   "resample": ("resample", "main", "Resample named Q1 trajectories to 50 Hz"),
   "import-pkl": ("import_pkl", "main", "Import trusted Q1 retargeting records"),
+  "motion-tokenizer": ("motion_tokenizer", "main", "Train or use a Q1 FSQ codec"),
   "index": ("library_index", "main", "Summarize a motion library"),
   "preflight": ("preflight", "main", "Check motion schema and static geometry"),
   "filter": ("filter_motions", "main", "Screen motions into reviewable manifests"),

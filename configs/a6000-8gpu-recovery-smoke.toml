@@ -1,0 +1,29 @@
+# Bounded tracking pipeline smoke for three curated LaFAN recovery windows.
+[train]
+robot_xml = "../assets/q1_v3/xml/q1_v3_mc.xml"
+motion_dir = "../logs/q1-recovery-smoke-references"
+output_dir = "../logs/q1-recovery-smoke"
+motion_storage = "device"
+max_motions = 0
+reset_start_probability = 0.25
+device = "cuda:0"
+num_envs = 1024
+model_batch_size = 1024
+policy_batch_size = 1024
+iterations = 12
+max_wall_seconds = 240
+replay_steps = 128
+model_batches = 2
+critic_epochs = 2
+critic_minibatches = 2
+physics_timestep = 0.002
+runtime_checks = "per_update"
+cache_reference_heads = true
+cache_goals = true
+mlp_precision = "bf16"
+fused_optimizers = true
+save_interval = 12
+profile_iterations = 4
+collective_timeout_seconds = 240
+randomize = false
+seed = 0

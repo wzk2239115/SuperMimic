@@ -63,6 +63,8 @@ class TrainCfg:
   # sessions. A seeded draw spreads the selection over every imported source.
   motion_selection: Literal["random", "first"] = "random"
   motion_seed: int = 0
+  reset_start_probability: float = 0.0
+  """Share of resets at frame zero of a uniformly selected training clip."""
   motion_memory_gb: float = 8.0
   motion_storage: Literal["shared", "device", "device-fp16"] = "shared"
   motion_cache_dir: Path | None = None
@@ -199,6 +201,24 @@ def rank_configuration(
   return cfg
 
 
+def _sample_reset_frames(
+  sampler: ReturnResetSampler, count: int, start_probability: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+  if start_probability == 0:
+    clips, frames, _ = sampler.sample(count)
+    return clips, frames
+  start_clips = torch.randint(len(sampler.lengths), (count,))
+  start_frames = torch.zeros_like(start_clips)
+  if start_probability == 1:
+    return start_clips, start_frames
+  clips, frames, _ = sampler.sample(count)
+  exact_start = torch.rand(count) < start_probability
+  return (
+    torch.where(exact_start, start_clips, clips),
+    torch.where(exact_start, start_frames, frames),
+  )
+
+
 def train(cfg: TrainCfg) -> Path:
   requested = cfg
   group = Distributed.from_environment(validation_mode=cfg.runtime_checks)
@@ -246,6 +266,8 @@ def _train(
     raise ValueError("Invalid replay size, motion limit or learning rate")
   if cfg.motion_memory_gb <= 0:
     raise ValueError("Allow a positive motion state budget")
+  if not 0 <= cfg.reset_start_probability <= 1:
+    raise ValueError("Reset start probability must be between zero and one")
   if cfg.profile_every < 0 or not 0 <= cfg.profile_iterations <= cfg.iterations:
     raise ValueError("Profile at most every iteration of this run")
   if cfg.profile_cuda_ranks and (
@@ -476,7 +498,7 @@ def _train(
     return batch.to(cfg.device) if mps else batch
 
   def reset(ids: torch.Tensor) -> None:
-    c, f, _ = sampler.sample(len(ids))
+    c, f = _sample_reset_frames(sampler, len(ids), cfg.reset_start_probability)
     c, f = c.to(collection_device), f.to(collection_device)
     reference = collection_motions.sequence(
       c, f, torch.zeros(1, dtype=torch.long, device=collection_device)
@@ -596,6 +618,7 @@ def _train(
       "action_lag": cfg.action_lag,
       "horizon": cfg.horizon,
       "model_warmup_iterations": cfg.model_warmup_iterations,
+      "reset_start_probability": cfg.reset_start_probability,
       "normalize_policy_objective": cfg.normalize_policy_objective,
       "normalize_model_objective": cfg.normalize_model_objective,
       "imagination_terminal_handling": TERMINAL_HANDLING,
@@ -722,6 +745,7 @@ def _train(
       saved_semantics = {
         "horizon": 32,
         "model_warmup_iterations": 0,
+        "reset_start_probability": 0.0,
         **saved_semantics,
       }
       if saved_semantics != identity["training_semantics"]:
