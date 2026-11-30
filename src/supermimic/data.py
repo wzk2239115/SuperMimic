@@ -18,6 +18,33 @@ from torch import Tensor
 from supermimic.robot import Q1Robot, normalize_quat, quat_apply
 
 
+def load_q1_qpos(path: Path, robot: Q1Robot, dt: float = 0.02) -> np.ndarray:
+  """Validate named Q1 references and return qpos in MuJoCo joint order."""
+  with np.load(path, allow_pickle=False) as data:
+    if str(data["robot_name"].item()) != "q1_v3":
+      raise ValueError(f"{path}: expected robot_name=q1_v3")
+    if str(data["root_quat_order"].item()) != "wxyz":
+      raise ValueError(f"{path}: expected WXYZ root quaternions")
+    if not np.isclose(float(data["fps"].item()), 1 / dt):
+      raise ValueError(f"{path}: resample to {1 / dt:g} Hz before training")
+    names = data["robot_joint_names"].tolist()
+    if len(names) != 22 or set(names) != set(robot.joint_names):
+      raise ValueError(f"{path}: Q1 joint names mismatch or duplicate")
+    raw = data["qpos"].astype(np.float64)
+  if raw.ndim != 2 or raw.shape[1] != 29 or len(raw) < 20:
+    raise ValueError(f"{path}: expected at least 20 frames of 29-dimensional qpos")
+  if not np.isfinite(raw).all():
+    raise ValueError(f"{path}: nonfinite qpos")
+  norms = np.linalg.norm(raw[:, 3:7], axis=-1)
+  if np.any(np.abs(norms - 1) > 0.01):
+    raise ValueError(f"{path}: root quaternion is not unit length")
+  raw[:, 3:7] /= norms[:, None]
+  return np.concatenate(
+    (raw[:, :7], raw[:, [7 + names.index(n) for n in robot.joint_names]]),
+    axis=-1,
+  )
+
+
 class Q1Motions:
   """Physical Q1 states in shared CPU storage or a bounded device buffer."""
 
@@ -167,29 +194,7 @@ class Q1Motions:
 
   def _decode(self, clip: int) -> Tensor:
     path = self.paths[clip]
-    with np.load(path, allow_pickle=False) as data:
-      if str(data["robot_name"].item()) != "q1_v3":
-        raise ValueError(f"{path}: expected robot_name=q1_v3")
-      if str(data["root_quat_order"].item()) != "wxyz":
-        raise ValueError(f"{path}: expected WXYZ root quaternions")
-      if not np.isclose(float(data["fps"].item()), 1 / self.dt):
-        raise ValueError(f"{path}: resample to {1 / self.dt:g} Hz before training")
-      names = data["robot_joint_names"].tolist()
-      if len(names) != 22 or set(names) != set(self.robot.joint_names):
-        raise ValueError(f"{path}: Q1 joint names mismatch or duplicate")
-      raw = data["qpos"].astype(np.float64)
-    if raw.ndim != 2 or raw.shape[1] != 29 or len(raw) < 20:
-      raise ValueError(f"{path}: expected at least 20 frames of 29-dimensional qpos")
-    if not np.isfinite(raw).all():
-      raise ValueError(f"{path}: nonfinite qpos")
-    norms = np.linalg.norm(raw[:, 3:7], axis=-1)
-    if np.any(np.abs(norms - 1) > 0.01):
-      raise ValueError(f"{path}: root quaternion is not unit length")
-    raw[:, 3:7] /= norms[:, None]
-    qpos = np.concatenate(
-      (raw[:, :7], raw[:, [7 + names.index(n) for n in self.robot.joint_names]]),
-      axis=-1,
-    )
+    qpos = load_q1_qpos(path, self.robot, self.dt)
     # MuJoCo handles quaternion signs and free-joint velocity conventions.
     qvel = np.empty((len(qpos), 28), dtype=np.float64)
     for t in range(len(qpos)):
