@@ -269,3 +269,20 @@ OUT="logs/q1-recovery-smoke-$(date +%Y%m%d-%H%M%S)"
 同一分支的 `supermimic motion-tokenizer train|encode|decode` 提供 UniAct 风格的离线
 Q1 FSQ 编解码，用于比较原轨迹和解码参考。在线按实测姿态选择 token 与多倒地姿态的
 恢复训练需要后续实验。
+
+### 生成倒地重置起点（MuJoCo CPU）
+
+```bash
+export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
+mkdir -p logs/q1-recovery-starts
+python tools/generate_q1_recovery_starts.py --seed 0 --per-mode 8 \
+  --output logs/q1-recovery-starts/train.npz
+python tools/generate_q1_recovery_starts.py --seed 1 --per-mode 8 \
+  --output logs/q1-recovery-starts/heldout.npz
+```
+
+仰卧、俯卧、左侧卧、右侧卧、深度折叠各生成相同数量的起点。每个候选在平地仿真中
+自由沉降 2 秒，并按最终姿态、接触、速度、限位及穿透量筛选。`qpos` 和 `qvel`
+使用具名 Q1 XML 的原始 MuJoCo 顺序，根部四元数是 WXYZ；NPZ 同时记录仿真接触连杆和
+资产摘要。这些文件是状态库，供独立恢复环境重置与评估使用。常规参考跟踪训练的
+`motion_dir` 应继续指向带时间顺序的轨迹文件。
