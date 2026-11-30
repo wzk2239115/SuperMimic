@@ -120,6 +120,11 @@ def merge_motion(pose: np.ndarray, trajectory: np.ndarray) -> np.ndarray:
 def train(args: argparse.Namespace) -> None:
   if args.steps < 1 or args.batch_size < 1:
     raise ValueError("--steps and --batch-size must be positive")
+  if any(
+    not math.isfinite(w) or w < 0
+    for w in (args.joint_position_weight, args.joint_velocity_weight)
+  ):
+    raise ValueError("Joint loss weights must be finite and nonnegative")
   paths = list(dict.fromkeys(path.resolve() for path in args.motions))
   if args.output.resolve() in paths:
     raise ValueError("Output must differ from all input motions")
@@ -146,6 +151,14 @@ def train(args: argparse.Namespace) -> None:
     reconstructed = model.decode_codes(codes)
     loss = F.mse_loss(reconstructed, target)
     loss = loss + 0.25 * F.mse_loss(reconstructed.diff(dim=1), target.diff(dim=1))
+    if args.joint_position_weight or args.joint_velocity_weight:
+      joint_error = (reconstructed[..., 4:] - target[..., 4:]) * model.scale[4:]
+      joint_velocity_error = joint_error.diff(dim=1) * 50.0
+      loss = (
+        loss
+        + args.joint_position_weight * joint_error.square().mean()
+        + args.joint_velocity_weight * joint_velocity_error.square().mean()
+      )
     optimizer.zero_grad()
     loss.backward()
     optimizer.step()
@@ -259,6 +272,18 @@ def main() -> None:
   training.add_argument("--steps", type=int, default=1000)
   training.add_argument("--batch-size", type=int, default=64)
   training.add_argument("--seed", type=int, default=0)
+  training.add_argument(
+    "--joint-position-weight",
+    type=float,
+    default=0.0,
+    help="Extra joint reconstruction loss in radians",
+  )
+  training.add_argument(
+    "--joint-velocity-weight",
+    type=float,
+    default=0.0,
+    help="Extra joint velocity reconstruction loss in radians per second",
+  )
   for name in ("encode", "decode"):
     command = commands.add_parser(name)
     command.add_argument("--model", type=Path, required=True)
