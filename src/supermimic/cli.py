@@ -8,6 +8,12 @@ from supermimic import __version__
 
 COMMANDS = {
   "train": ("train", "main", "Train directly with explicit CLI options"),
+  "recovery-train": ("recovery_train", "main", "Train an independent Q1 get-up policy"),
+  "recovery-eval": (
+    "recovery_train",
+    "eval_main",
+    "Evaluate standing success by start pose",
+  ),
   "launch": ("launch", "main", "Launch single/multiple ranks from TOML"),
   "eval": ("evaluate", "main", "Evaluate checkpoint clips deterministically"),
   "play": ("play", "main", "View or save a policy rollout"),

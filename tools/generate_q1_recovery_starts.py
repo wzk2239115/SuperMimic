@@ -99,7 +99,50 @@ def settle(
   return support, penetration
 
 
-def generate(xml: Path, output: Path, per_mode: int, seed: int, attempts: int) -> None:
+def supported_pose(
+  robot: Q1Robot, data: mujoco.MjData, mode: str, rng: np.random.Generator
+) -> tuple[list[str], float] | None:
+  """Place both feet on the floor near standing or crouched height."""
+  model = robot.model
+  mujoco.mj_resetData(model, data)
+  qpos = data.qpos
+  hip, knee = (-0.10, 0.20) if mode == "upright" else (-0.62, 1.18)
+  hip, knee = hip + rng.uniform(-0.04, 0.04), knee + rng.uniform(-0.06, 0.06)
+  foot_pitch = rng.uniform(-0.025, 0.025)
+  for side in ("left", "right"):
+    for joint, angle in (
+      ("hip_pitch", hip),
+      ("knee", knee),
+      ("ankle_pitch", foot_pitch - hip - knee),
+      ("elbow", rng.uniform(0.05, 0.3)),
+    ):
+      qpos[model.joint(f"{side}_{joint}_joint").qposadr[0]] = angle
+  mujoco.mju_axisAngle2Quat(
+    qpos[3:7], np.array([0.0, 0.0, 1.0]), rng.uniform(-np.pi, np.pi)
+  )
+  qpos[2] -= floor_clearance(model, qpos[None])[0] + 0.001
+  mujoco.mj_forward(model, data)
+  support, penetration = ground_contact(robot, data)
+  expected = {"left_ankle_roll_link", "right_ankle_roll_link"}
+  limits = robot.joint_limits.numpy()
+  if (
+    set(support) != expected
+    or penetration > 0.004
+    or np.any(qpos[7:] < limits[:, 0])
+    or np.any(qpos[7:] > limits[:, 1])
+  ):
+    return None
+  return support, penetration
+
+
+def generate(
+  xml: Path,
+  output: Path,
+  per_mode: int,
+  seed: int,
+  attempts: int,
+  include_curriculum: bool = False,
+) -> None:
   robot = Q1Robot(xml)
   data = mujoco.MjData(robot.model)
   rng = np.random.default_rng(seed)
@@ -109,12 +152,18 @@ def generate(xml: Path, output: Path, per_mode: int, seed: int, attempts: int) -
   supports: list[str] = []
   penetrations: list[float] = []
   attempts_by_class: dict[str, int] = {}
-  for mode in MODES:
+  modes = (*MODES, "upright", "crouched") if include_curriculum else tuple(MODES)
+  for mode in modes:
     accepted = 0
     for attempt in range(1, attempts + 1):
-      result = settle(robot, data, sample_pose(robot, mode, rng))
-      if result is None or final_class(robot, data) != mode:
-        continue
+      if mode in MODES:
+        result = settle(robot, data, sample_pose(robot, mode, rng))
+        if result is None or final_class(robot, data) != mode:
+          continue
+      else:
+        result = supported_pose(robot, data, mode, rng)
+        if result is None:
+          continue
       support, penetration = result
       positions.append(data.qpos.copy())
       velocities.append(data.qvel.copy())
@@ -149,7 +198,7 @@ def generate(xml: Path, output: Path, per_mode: int, seed: int, attempts: int) -
       {
         "output": str(output),
         "states": len(labels),
-        "per_class": dict.fromkeys(MODES, per_mode),
+        "per_class": dict.fromkeys(modes, per_mode),
         "attempts_by_class": attempts_by_class,
         "max_penetration_m": max(penetrations),
       }
@@ -166,6 +215,11 @@ def main() -> None:
   parser.add_argument(
     "--attempts", type=int, default=1000, help="Maximum per pose class"
   )
+  parser.add_argument(
+    "--include-curriculum",
+    action="store_true",
+    help="Include upright and crouched bilateral-contact anchors",
+  )
   args = parser.parse_args()
   if not 1 <= args.per_mode <= args.attempts:
     parser.error("Require 1 <= --per-mode <= --attempts")
@@ -173,7 +227,14 @@ def main() -> None:
     parser.error("--seed must be nonnegative")
   if args.output.exists():
     parser.error(f"Output already exists: {args.output}")
-  generate(args.xml, args.output, args.per_mode, args.seed, args.attempts)
+  generate(
+    args.xml,
+    args.output,
+    args.per_mode,
+    args.seed,
+    args.attempts,
+    args.include_curriculum,
+  )
 
 
 if __name__ == "__main__":

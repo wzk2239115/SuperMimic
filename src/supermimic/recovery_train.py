@@ -1,0 +1,431 @@
+"""Train and evaluate a simulated Q1 controller on the independent get-up task."""
+
+import hashlib
+import json
+import math
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+import torch
+import tyro
+from torch import Tensor
+
+from supermimic.checkpoint import StopRequest, atomic_save
+from supermimic.distributed import Distributed
+from supermimic.recovery_env import RecoveryEnv
+from supermimic.recovery_ppo import ActorCritic, RolloutBatch, compute_gae, update_ppo
+from supermimic.recovery_starts import RecoveryStarts
+from supermimic.robot import Q1Robot
+
+FORMAT = "q1-recovery-ppo-v1"
+FALLEN = ("face_up", "face_down", "left_side", "right_side", "folded")
+
+
+@dataclass
+class TrainCfg:
+  robot_xml: Path
+  starts: Path
+  output_dir: Path
+  device: str = "cpu"
+  num_envs: int = 1024
+  """Total simulated environments across ranks."""
+  updates: int = 600
+  """Total target update count, including any updates from --resume."""
+  rollout_steps: int = 32
+  episode_steps: int = 500
+  stand_steps: int = 100
+  upright_updates: int = 60
+  crouch_updates: int = 60
+  hidden: int = 128
+  learning_rate: float = 3e-4
+  epochs: int = 3
+  minibatches: int = 4
+  save_interval: int = 20
+  max_wall_seconds: int = 0
+  seed: int = 0
+  cpu_threads: int = 4
+  randomize: bool = False
+  balance_imitation: bool = False
+  """Initialize the actor from an upright-only simulation balance teacher."""
+  resume: Path | None = None
+  """Resume learner weights and optimizer into a fresh run directory."""
+
+
+@dataclass
+class EvalCfg:
+  robot_xml: Path
+  starts: Path
+  checkpoint: Path
+  output: Path
+  device: str = "cpu"
+  num_envs: int = 24
+  cpu_threads: int = 4
+
+
+def checkpoint_on(path: Path, robot: Q1Robot, device: str) -> dict:
+  payload = torch.load(path, map_location=device, weights_only=True)
+  if payload["format"] != FORMAT or payload["asset_sha256"] != robot.asset_sha256:
+    raise ValueError(
+      "Recovery checkpoint does not match the Q1 model or training format"
+    )
+  return payload
+
+
+def pose_counts(success: Tensor, completed: Tensor, labels: tuple[str, ...]) -> dict:
+  return {
+    label: {
+      "successful": won,
+      "episodes": total,
+      "success_rate": won / total if total else None,
+    }
+    for label, won, total in zip(
+      labels, success.tolist(), completed.tolist(), strict=True
+    )
+  }
+
+
+def build_pools(cfg: TrainCfg, starts: RecoveryStarts) -> dict[str, Tensor]:
+  pools = {"all": starts.pool(FALLEN)}
+  if "upright" in starts.labels:
+    pools["all"] = torch.cat((pools["all"], starts.pool(("upright",))))
+  if "crouched" in starts.labels:
+    pools["all"] = torch.cat((pools["all"], starts.pool(("crouched",))))
+  if cfg.upright_updates:
+    pools["upright"] = starts.pool(("upright",))
+  if cfg.crouch_updates:
+    pools["crouched"] = starts.pool(("upright", "crouched"))
+  return pools
+
+
+def stage_for(update: int, cfg: TrainCfg) -> str:
+  if update <= cfg.upright_updates:
+    return "upright"
+  if update <= cfg.upright_updates + cfg.crouch_updates:
+    return "crouched"
+  return "all"
+
+
+@torch.no_grad()
+def rollout(
+  env: RecoveryEnv,
+  model: ActorCritic,
+  starts: RecoveryStarts,
+  pool: Tensor,
+  start_indices: Tensor,
+  steps: int,
+) -> tuple[RolloutBatch, Tensor, Tensor, Tensor]:
+  observations, critics, actions, log_probs, values = [], [], [], [], []
+  rewards, next_values, dones, terminals = [], [], [], []
+  completed = torch.zeros(len(starts.labels), dtype=torch.long, device=env.device)
+  won = torch.zeros_like(completed)
+  obs, critic = env.observations()
+  for _ in range(steps):
+    action, log_prob, value = model.act(obs, critic)
+    next_obs, next_critic, reward, success, timeout = env.step(action)
+    done = success | timeout
+    observations.append(obs)
+    critics.append(critic)
+    actions.append(action)
+    log_probs.append(log_prob)
+    values.append(value)
+    rewards.append(reward)
+    next_values.append(model.value(next_critic))
+    dones.append(done)
+    terminals.append(success)
+
+    ended = done.nonzero(as_tuple=True)[0]
+    if ended.numel():
+      classes = starts.class_ids[start_indices[ended]]
+      completed.index_add_(0, classes, torch.ones_like(classes))
+      won.index_add_(0, classes, success[ended].long())
+      replacement = pool[torch.randint(pool.numel(), ended.shape, device=env.device)]
+      start_indices[ended] = replacement
+      obs, critic = env.reset(ended, replacement)
+    else:
+      obs, critic = next_obs, next_critic
+
+  reward_batch, value_batch = torch.stack(rewards), torch.stack(values)
+  advantage, returns = compute_gae(
+    reward_batch,
+    value_batch,
+    torch.stack(next_values),
+    torch.stack(dones),
+    torch.stack(terminals),
+  )
+  batch = RolloutBatch(
+    observations=torch.stack(observations),
+    privileged=torch.stack(critics),
+    actions=torch.stack(actions),
+    log_probs=torch.stack(log_probs),
+    values=value_batch,
+    advantages=advantage,
+    returns=returns,
+  )
+  return batch, won, completed, reward_batch.mean()
+
+
+def init_device(requested: str, group: Distributed) -> str:
+  dev = torch.device(requested)
+  if dev.type == "cpu":
+    return "cpu"
+  if dev.type != "cuda":
+    raise ValueError("Recovery simulation supports CPU MuJoCo or CUDA MuJoCo Warp")
+  index = group.local_rank if group.enabled else (dev.index or 0)
+  if not 0 <= index < torch.cuda.device_count():
+    raise ValueError(f"CUDA device {index} is unavailable")
+  torch.cuda.set_device(index)
+  return f"cuda:{index}"
+
+
+def train(cfg: TrainCfg) -> None:
+  positive = (
+    cfg.updates,
+    cfg.num_envs,
+    cfg.rollout_steps,
+    cfg.episode_steps,
+    cfg.stand_steps,
+    cfg.epochs,
+    cfg.minibatches,
+    cfg.save_interval,
+    cfg.hidden,
+    cfg.cpu_threads,
+  )
+  nonnegative = (
+    cfg.upright_updates,
+    cfg.crouch_updates,
+    cfg.max_wall_seconds,
+    cfg.seed,
+  )
+  if min(positive) < 1 or min(nonnegative) < 0 or cfg.stand_steps > cfg.episode_steps:
+    raise ValueError("Invalid recovery updates, environment counts, or episode lengths")
+  if not math.isfinite(cfg.learning_rate) or cfg.learning_rate <= 0:
+    raise ValueError("Learning rate must be finite and positive")
+  begin = time.monotonic()
+  torch.set_num_threads(cfg.cpu_threads)
+  group = Distributed.from_environment(validation_mode="per_update")
+  device = init_device(cfg.device, group)
+  num_envs = group.share(cfg.num_envs, "Recovery environment count")
+  if num_envs < 1 or num_envs * cfg.rollout_steps % cfg.minibatches:
+    raise ValueError("Local rollout size must be positive and divisible by minibatches")
+  group.initialize(device)
+  try:
+    with StopRequest() as stop:
+      train_group(cfg, group, device, num_envs, begin, stop)
+  finally:
+    group.shutdown()
+
+
+def train_group(
+  cfg: TrainCfg,
+  group: Distributed,
+  device: str,
+  num_envs: int,
+  begin: float,
+  stop: StopRequest,
+) -> None:
+  with group.checked("initialize recovery task"):
+    torch.manual_seed(cfg.seed + group.rank)
+    robot = Q1Robot(cfg.robot_xml).to(device)
+    starts = RecoveryStarts.load(cfg.starts, robot, device)
+    pools = build_pools(cfg, starts)
+    if cfg.balance_imitation and not cfg.resume:
+      balance_starts = starts.pool(("upright",))
+    env = RecoveryEnv(
+      robot,
+      starts,
+      num_envs,
+      device,
+      cfg.episode_steps,
+      cfg.stand_steps,
+      randomize=cfg.randomize,
+    )
+    model = ActorCritic(env.actor_obs_dim, env.critic_obs_dim, 22, cfg.hidden).to(
+      device
+    )
+    optimizer = torch.optim.Adam(model.parameters(), lr=cfg.learning_rate)
+    with cfg.starts.open("rb") as stream:
+      starts_digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    first_update = 1
+    if cfg.resume:
+      payload = checkpoint_on(cfg.resume, robot, device)
+      if starts_digest != payload["starts_sha256"]:
+        raise ValueError("Resume requires the original training start bank")
+      if (cfg.hidden, cfg.episode_steps, cfg.stand_steps) != (
+        payload["hidden"],
+        payload["episode_steps"],
+        payload["stand_steps"],
+      ):
+        raise ValueError("Resume requires matching model width and episode criteria")
+      model.load_state_dict(payload["model"])
+      optimizer.load_state_dict(payload["optimizer"])
+      for param_group in optimizer.param_groups:
+        param_group["lr"] = cfg.learning_rate
+      first_update = payload["update"] + 1
+      if first_update > cfg.updates:
+        raise ValueError("Target updates must exceed the resumed checkpoint update")
+    if group.main:
+      cfg.output_dir.mkdir(parents=True, exist_ok=False)
+      (cfg.output_dir / "config.json").write_text(
+        json.dumps(asdict(cfg), indent=2, default=str) + "\n"
+      )
+  group.broadcast_parameters([model])
+  if cfg.balance_imitation and not cfg.resume:
+    from supermimic.recovery_balance import balance_demonstrations
+
+    with group.checked("collect upright balance demonstrations"):
+      demo_obs, demo_actions = balance_demonstrations(
+        env, starts, balance_starts, cfg.stand_steps + 32
+      )
+    actor_parameters = tuple(model.actor.parameters())
+    for _ in range(10):
+      group.begin_update()
+      imitation_loss = (model.deterministic(demo_obs) - demo_actions).square().mean()
+      group.require_finite(imitation_loss, "Nonfinite balance imitation loss")
+      optimizer.zero_grad(set_to_none=True)
+      imitation_loss.backward()
+      group.average_gradients(actor_parameters)
+      group.validate_update()
+      optimizer.step()
+    loss = group.mean([float(imitation_loss.detach())])[0]
+    if group.main:
+      print(json.dumps({"balance_imitation_loss": loss}), flush=True)
+  ids = torch.arange(num_envs, device=device)
+  stage = None
+  selected = torch.empty_like(ids)
+  for update in range(first_update, cfg.updates + 1):
+    phase = stage_for(update, cfg)
+    pool = pools[phase]
+    with group.checked("collect recovery rollout"):
+      if phase != stage:
+        selected = pool[torch.randint(pool.numel(), (num_envs,), device=device)]
+        env.reset(ids, selected)
+        stage = phase
+      batch, success, completed, reward = rollout(
+        env, model, starts, pool, selected, cfg.rollout_steps
+      )
+    stats = update_ppo(
+      model, optimizer, batch, group, epochs=cfg.epochs, minibatches=cfg.minibatches
+    )
+    group.sum_(success)
+    group.sum_(completed)
+    group.sum_(reward)
+    elapsed = time.monotonic() - begin
+    stop_now = group.any(
+      stop.requested or bool(cfg.max_wall_seconds and elapsed >= cfg.max_wall_seconds)
+    )
+    save_now = stop_now or update == cfg.updates or update % cfg.save_interval == 0
+    with group.checked("save recovery metrics and checkpoint"):
+      if group.main:
+        metrics = {
+          "update": update,
+          "stage": stage,
+          "ranks": group.world_size,
+          "num_envs": cfg.num_envs,
+          "elapsed_seconds": elapsed,
+          "reward_mean": float(reward) / group.world_size,
+          "per_pose_class": pose_counts(success, completed, starts.labels),
+          **stats,
+        }
+        with (cfg.output_dir / "metrics.jsonl").open("a") as stream:
+          stream.write(json.dumps(metrics) + "\n")
+        print(json.dumps(metrics), flush=True)
+        if save_now:
+          checkpoint = cfg.output_dir / f"recovery_{update}.pt"
+          atomic_save(
+            {
+              "format": FORMAT,
+              "asset_sha256": robot.asset_sha256,
+              "starts_sha256": starts_digest,
+              "update": update,
+              "hidden": cfg.hidden,
+              "episode_steps": cfg.episode_steps,
+              "stand_steps": cfg.stand_steps,
+              "model": model.state_dict(),
+              "optimizer": optimizer.state_dict(),
+            },
+            checkpoint,
+          )
+          print(json.dumps({"checkpoint": str(checkpoint)}), flush=True)
+    if stop_now:
+      break
+
+
+@torch.no_grad()
+def evaluate(cfg: EvalCfg) -> None:
+  if min(cfg.num_envs, cfg.cpu_threads) < 1:
+    raise ValueError("Evaluation environment and CPU thread counts must be positive")
+  if cfg.output.exists():
+    raise FileExistsError(cfg.output)
+  torch.set_num_threads(cfg.cpu_threads)
+  device = init_device(cfg.device, Distributed.detached())
+  robot = Q1Robot(cfg.robot_xml).to(device)
+  starts = RecoveryStarts.load(cfg.starts, robot, device)
+  payload = checkpoint_on(cfg.checkpoint, robot, device)
+  local_envs = min(len(starts.states), cfg.num_envs)
+  env = RecoveryEnv(
+    robot, starts, local_envs, device, payload["episode_steps"], payload["stand_steps"]
+  )
+  model = ActorCritic(env.actor_obs_dim, env.critic_obs_dim, 22, payload["hidden"]).to(
+    device
+  )
+  model.load_state_dict(payload["model"])
+  model.eval()
+  ids = torch.arange(local_envs, device=device)
+  passed = torch.zeros(len(starts.states), dtype=torch.bool, device=device)
+  longest_hold = torch.zeros_like(passed, dtype=torch.long)
+  peak_height = starts.states[:, 2].clone()
+  for start in range(0, len(starts.states), local_envs):
+    current = (ids + start).clamp_max(len(starts.states) - 1)
+    valid = min(local_envs, len(starts.states) - start)
+    obs, _ = env.reset(ids, current)
+    finished = ids >= valid
+    success = torch.zeros_like(finished)
+    hold = torch.zeros_like(ids)
+    height = starts.states[current, 2].clone()
+    for _ in range(payload["episode_steps"]):
+      obs, _, _, stood_up, timeout = env.step(model.deterministic(obs))
+      success |= stood_up & ~finished
+      hold = torch.where(finished, hold, torch.maximum(hold, env.stand_count))
+      height = torch.where(
+        finished, height, torch.maximum(height, env.simulator.qpos[:, 2])
+      )
+      finished |= stood_up | timeout
+      if bool(finished.all()):
+        break
+    passed[start : start + valid] = success[:valid]
+    longest_hold[start : start + valid] = hold[:valid]
+    peak_height[start : start + valid] = height[:valid]
+
+  nclasses = len(starts.labels)
+  success = torch.zeros(nclasses, dtype=torch.long, device=device)
+  success.index_add_(0, starts.class_ids, passed.long())
+  completed = torch.bincount(starts.class_ids, minlength=nclasses)
+  classes = pose_counts(success, completed, starts.labels)
+  for class_id, label in enumerate(starts.labels):
+    mask = starts.class_ids == class_id
+    classes[label]["longest_stand_seconds"] = float(longest_hold[mask].max()) * 0.02
+    classes[label]["mean_peak_pelvis_height_m"] = float(peak_height[mask].mean())
+  result = {
+    "checkpoint": str(cfg.checkpoint),
+    "start_bank": str(cfg.starts),
+    "stand_steps": payload["stand_steps"],
+    "episode_steps": payload["episode_steps"],
+    "per_pose_class": classes,
+  }
+  cfg.output.parent.mkdir(parents=True, exist_ok=True)
+  with cfg.output.open("x") as stream:
+    stream.write(json.dumps(result, indent=2) + "\n")
+  print(json.dumps(result), flush=True)
+
+
+def main() -> None:
+  train(tyro.cli(TrainCfg))
+
+
+def eval_main() -> None:
+  evaluate(tyro.cli(EvalCfg))
+
+
+if __name__ == "__main__":
+  main()

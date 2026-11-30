@@ -286,3 +286,26 @@ python tools/generate_q1_recovery_starts.py --seed 1 --per-mode 8 \
 使用具名 Q1 XML 的原始 MuJoCo 顺序，根部四元数是 WXYZ；NPZ 同时记录仿真接触连杆和
 资产摘要。这些文件是状态库，供独立恢复环境重置与评估使用。常规参考跟踪训练的
 `motion_dir` 应继续指向带时间顺序的轨迹文件。
+
+### 独立起身 PPO
+
+`supermimic recovery-train` 从起点库初始化仿真，依次采样近直立、近直立与低蹲、
+全部姿态三组起点。用生成脚本的 `--include-curriculum` 在原五类起点之外加入双脚
+接触的直立和低蹲起点。演员读取关节、IMU 和上一时刻命令，输出有界的关节目标增量。
+训练时可用仿真的高度和接触。动作目标经过 XML 关节限位和模拟器扭矩限制。
+`--balance-imitation` 可先模仿仿真中的直立平衡教师，再用 PPO 更新。
+
+`supermimic recovery-eval` 逐类统计独立起点上的成功率。默认在 50 Hz 下连续满足
+双脚接地、姿态接近直立、其它连杆离地、低速度 100 步（2 秒）才算成功。
+固定步数课程是初版设置，正式长训前查看独立评估中的最长站立时间。恢复检查点只保存
+策略和优化器，`--resume` 使用原起点库并从新的一批仿真环境继续。
+
+首轮 8 卡短测在 Linux 容器中运行，使用已有的训练 Python：
+
+```bash
+bash tools/run_q1_recovery_8gpu.sh /path/to/your/a6000/venv/bin/python
+```
+
+脚本用训练与评估的不同随机种子，跑最多 16 次更新，然后在 CPU 上对独立起点评估。
+输出包含 checkpoint、训练日志以及 `eval.json`。当前任务训练的是连续控制基线，
+它可用于获取成功短片段，为后续按反馈选择离散动作 token 提供对照。
