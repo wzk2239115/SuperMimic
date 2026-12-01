@@ -314,3 +314,24 @@ bash tools/run_q1_recovery_8gpu.sh /path/to/your/a6000/venv/bin/python
 这样 PPO 采样及更新都使用固定的高斯标准差；确定性评估保持原验收条件。
 `recovery-eval --balance-handoff` 是可选仿真对照。策略先自行进入高位双脚支撑，
 然后踝部闭环控制器可接手稳住，逐类记录实际发生交接的回合数量。
+
+### 直立和低蹲纠偏蒸馏
+
+`recovery-distill` 用支持姿态的仿真教师给策略偏离后的状态重新标注动作。每轮逐步降低
+教师参与比例，同时保留最初的教师数据和近期纠偏数据。`recovery-eval` 默认只运行
+蒸馏后的策略，验收条件仍为双脚接触和连续站稳 2 秒。倒地五类未纳入该蒸馏任务。
+
+复用原短测生成的训练起点库与独立起点库（包括直立和低蹲），可直接在 CPU 运行：
+
+```bash
+RUN=logs/q1-recovery-ppo-smoke.DzTg8b
+OUT=logs/q1-recovery-distill
+XML=assets/q1_v3/xml/q1_v3_mc.xml
+python -m supermimic recovery-distill --robot-xml "$XML" \
+  --starts "$RUN/train.npz" --output-dir "$OUT" --rounds 16 --save-interval 4
+python -m supermimic recovery-eval --robot-xml "$XML" \
+  --starts "$RUN/heldout.npz" --checkpoint "$OUT/distill_8.pt" \
+  --output "$OUT/eval-8.json" --num-envs 16
+```
+
+蒸馏训练的 `mixed_rollout_*` 是含教师干预的采集计数，用独立评估报告策略成功率。

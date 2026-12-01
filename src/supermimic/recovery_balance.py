@@ -37,6 +37,20 @@ def upright_teacher_actions(env: RecoveryEnv, anchor_q: Tensor) -> Tensor:
   return ((target - previous_target) / TARGET_STEP_RAD).clamp(-0.99, 0.99).atanh()
 
 
+def nominal_upright_target(env: RecoveryEnv) -> Tensor:
+  """Return the common symmetric standing target in Q1 model order."""
+  nominal = env.robot.default_q.clone()
+  for side in ("left", "right"):
+    for joint, angle in (
+      ("hip_pitch", -0.10),
+      ("knee", 0.20),
+      ("ankle_pitch", -0.10),
+      ("elbow", 0.15),
+    ):
+      nominal[env.robot.joint_names.index(f"{side}_{joint}_joint")] = angle
+  return nominal
+
+
 class BalanceHandoff:
   """Optional evaluation controller for the phase after a safe upright entry."""
 
@@ -47,15 +61,7 @@ class BalanceHandoff:
       7 + env.robot.joint_names.index(f"{side}_knee_joint")
       for side in ("left", "right")
     ]
-    nominal = env.robot.default_q.clone()
-    for side in ("left", "right"):
-      for joint, angle in (
-        ("hip_pitch", -0.10),
-        ("knee", 0.20),
-        ("ankle_pitch", -0.10),
-        ("elbow", 0.15),
-      ):
-        nominal[env.robot.joint_names.index(f"{side}_{joint}_joint")] = angle
+    nominal = nominal_upright_target(env)
     self.anchor = nominal.expand(env.num_envs, -1)
 
   def action(self, policy_action: Tensor) -> tuple[Tensor, Tensor]:

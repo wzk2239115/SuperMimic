@@ -9,6 +9,11 @@ from supermimic import __version__
 COMMANDS = {
   "train": ("train", "main", "Train directly with explicit CLI options"),
   "recovery-train": ("recovery_train", "main", "Train an independent Q1 get-up policy"),
+  "recovery-distill": (
+    "recovery_distill",
+    "main",
+    "Distill upright and crouched Q1 recovery",
+  ),
   "recovery-eval": (
     "recovery_train",
     "eval_main",
