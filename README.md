@@ -309,3 +309,8 @@ bash tools/run_q1_recovery_8gpu.sh /path/to/your/a6000/venv/bin/python
 脚本用训练与评估的不同随机种子，跑最多 16 次更新，然后在 CPU 上对独立起点评估。
 输出包含 checkpoint、训练日志以及 `eval.json`。当前任务训练的是连续控制基线，
 它可用于获取成功短片段，为后续按反馈选择离散动作 token 提供对照。
+
+直立探索噪声的对照可以从同一 checkpoint 和起点库续训，设置 `--fixed-action-std 0.05`。
+这样 PPO 采样及更新都使用固定的高斯标准差；确定性评估保持原验收条件。
+`recovery-eval --balance-handoff` 是可选仿真对照。策略先自行进入高位双脚支撑，
+然后踝部闭环控制器可接手稳住，逐类记录实际发生交接的回合数量。

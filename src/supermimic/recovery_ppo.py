@@ -13,15 +13,37 @@ from supermimic.models import mlp
 class ActorCritic(nn.Module):
   """Proprioceptive actor and a critic that can use simulator-only state."""
 
+  _fixed_log_std: Tensor | None
+
   def __init__(
-    self, obs_dim: int, privileged_dim: int, action_dim: int, hidden: int = 128
+    self,
+    obs_dim: int,
+    privileged_dim: int,
+    action_dim: int,
+    hidden: int = 128,
+    *,
+    fixed_action_std: float | None = None,
   ):
     super().__init__()
     if min(obs_dim, privileged_dim, action_dim, hidden) < 1:
       raise ValueError("Actor and critic dimensions must be positive")
+    if fixed_action_std is not None and (
+      not math.isfinite(fixed_action_std) or fixed_action_std <= 0.0
+    ):
+      raise ValueError("Fixed action standard deviation must be finite and positive")
     self.actor = mlp(obs_dim, (hidden, hidden), action_dim)
     self.critic = mlp(privileged_dim, (hidden, hidden), 1)
-    self.log_std = nn.Parameter(torch.full((action_dim,), -1.6))
+    # Keep the learned parameter in old model and optimizer checkpoints.
+    self.log_std = nn.Parameter(
+      torch.full((action_dim,), -1.6), requires_grad=fixed_action_std is None
+    )
+    self.register_buffer(
+      "_fixed_log_std",
+      torch.full((action_dim,), math.log(fixed_action_std))
+      if fixed_action_std is not None
+      else None,
+      persistent=False,
+    )
     final_layer = self.actor[-1]
     assert isinstance(final_layer, nn.Linear)
     nn.init.orthogonal_(final_layer.weight, gain=0.01)
@@ -38,10 +60,15 @@ class ActorCritic(nn.Module):
       dim=-1
     )
 
+  def _action_log_std(self) -> Tensor:
+    if self._fixed_log_std is not None:
+      return self._fixed_log_std
+    return self.log_std.clamp(-5.0, 2.0)
+
   @torch.no_grad()
   def act(self, obs: Tensor, privileged: Tensor) -> tuple[Tensor, Tensor, Tensor]:
     mean = self.deterministic(obs)
-    log_std = self.log_std.clamp(-5.0, 2.0)
+    log_std = self._action_log_std()
     standardized = torch.randn_like(mean)
     action = mean + log_std.exp() * standardized
     return action, self._log_prob(standardized, log_std), self.value(privileged)
@@ -50,7 +77,7 @@ class ActorCritic(nn.Module):
     self, obs: Tensor, privileged: Tensor, actions: Tensor
   ) -> tuple[Tensor, Tensor, Tensor]:
     mean = self.deterministic(obs)
-    log_std = self.log_std.clamp(-5.0, 2.0)
+    log_std = self._action_log_std()
     standardized = (actions - mean) * (-log_std).exp()
     entropy = (log_std + 0.5 * (1.0 + math.log(2 * math.pi))).sum()
     return (

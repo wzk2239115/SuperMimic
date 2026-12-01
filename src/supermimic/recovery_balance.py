@@ -37,6 +37,44 @@ def upright_teacher_actions(env: RecoveryEnv, anchor_q: Tensor) -> Tensor:
   return ((target - previous_target) / TARGET_STEP_RAD).clamp(-0.99, 0.99).atanh()
 
 
+class BalanceHandoff:
+  """Optional evaluation controller for the phase after a safe upright entry."""
+
+  def __init__(self, env: RecoveryEnv):
+    self.env = env
+    self.active = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+    self.knees = [
+      7 + env.robot.joint_names.index(f"{side}_knee_joint")
+      for side in ("left", "right")
+    ]
+    nominal = env.robot.default_q.clone()
+    for side in ("left", "right"):
+      for joint, angle in (
+        ("hip_pitch", -0.10),
+        ("knee", 0.20),
+        ("ankle_pitch", -0.10),
+        ("elbow", 0.15),
+      ):
+        nominal[env.robot.joint_names.index(f"{side}_{joint}_joint")] = angle
+    self.anchor = nominal.expand(env.num_envs, -1)
+
+  def action(self, policy_action: Tensor) -> tuple[Tensor, Tensor]:
+    state = self.env.simulator.qpos
+    height = state[:, 2] / self.env.nominal_height
+    upright_cos = 1 - 2 * normalize_quat(state[:, 3:7])[:, 1:3].square().sum(-1)
+    ready = (
+      (self.env.stand_count > 0)
+      & (height >= 0.90)
+      & (state[:, self.knees].abs().amax(dim=-1) <= 0.55)
+    )
+    stable_enough = (
+      (height >= 0.78) & (upright_cos >= 0.87) & ~self.env.support_contacts[:, 2]
+    )
+    self.active = ready | (self.active & stable_enough)
+    balance = upright_teacher_actions(self.env, self.anchor)
+    return torch.where(self.active[:, None], balance, policy_action), self.active
+
+
 @torch.no_grad()
 def balance_demonstrations(
   env: RecoveryEnv, starts: RecoveryStarts, upright: Tensor, steps: int

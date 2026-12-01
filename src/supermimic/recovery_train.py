@@ -13,6 +13,7 @@ from torch import Tensor
 
 from supermimic.checkpoint import StopRequest, atomic_save
 from supermimic.distributed import Distributed
+from supermimic.recovery_balance import BalanceHandoff, balance_demonstrations
 from supermimic.recovery_env import RecoveryEnv
 from supermimic.recovery_ppo import ActorCritic, RolloutBatch, compute_gae, update_ppo
 from supermimic.recovery_starts import RecoveryStarts
@@ -39,6 +40,8 @@ class TrainCfg:
   crouch_updates: int = 60
   hidden: int = 128
   learning_rate: float = 3e-4
+  fixed_action_std: float | None = None
+  """Fix training exploration std in Gaussian latent coordinates."""
   epochs: int = 3
   minibatches: int = 4
   save_interval: int = 20
@@ -61,6 +64,8 @@ class EvalCfg:
   device: str = "cpu"
   num_envs: int = 24
   cpu_threads: int = 4
+  balance_handoff: bool = False
+  """Let the balance controller take over only after the policy reaches upright."""
 
 
 def checkpoint_on(path: Path, robot: Q1Robot, device: str) -> dict:
@@ -201,6 +206,10 @@ def train(cfg: TrainCfg) -> None:
     raise ValueError("Invalid recovery updates, environment counts, or episode lengths")
   if not math.isfinite(cfg.learning_rate) or cfg.learning_rate <= 0:
     raise ValueError("Learning rate must be finite and positive")
+  if cfg.fixed_action_std is not None and (
+    not math.isfinite(cfg.fixed_action_std) or cfg.fixed_action_std <= 0
+  ):
+    raise ValueError("Fixed action std must be finite and positive")
   begin = time.monotonic()
   torch.set_num_threads(cfg.cpu_threads)
   group = Distributed.from_environment(validation_mode="per_update")
@@ -240,9 +249,13 @@ def train_group(
       cfg.stand_steps,
       randomize=cfg.randomize,
     )
-    model = ActorCritic(env.actor_obs_dim, env.critic_obs_dim, 22, cfg.hidden).to(
-      device
-    )
+    model = ActorCritic(
+      env.actor_obs_dim,
+      env.critic_obs_dim,
+      22,
+      cfg.hidden,
+      fixed_action_std=cfg.fixed_action_std,
+    ).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=cfg.learning_rate)
     with cfg.starts.open("rb") as stream:
       starts_digest = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -271,8 +284,6 @@ def train_group(
       )
   group.broadcast_parameters([model])
   if cfg.balance_imitation and not cfg.resume:
-    from supermimic.recovery_balance import balance_demonstrations
-
     with group.checked("collect upright balance demonstrations"):
       demo_obs, demo_actions = balance_demonstrations(
         env, starts, balance_starts, cfg.stand_steps + 32
@@ -341,6 +352,7 @@ def train_group(
               "hidden": cfg.hidden,
               "episode_steps": cfg.episode_steps,
               "stand_steps": cfg.stand_steps,
+              "fixed_action_std": cfg.fixed_action_std,
               "model": model.state_dict(),
               "optimizer": optimizer.state_dict(),
             },
@@ -375,16 +387,23 @@ def evaluate(cfg: EvalCfg) -> None:
   passed = torch.zeros(len(starts.states), dtype=torch.bool, device=device)
   longest_hold = torch.zeros_like(passed, dtype=torch.long)
   peak_height = starts.states[:, 2].clone()
+  handoff_reached = torch.zeros_like(passed)
   for start in range(0, len(starts.states), local_envs):
     current = (ids + start).clamp_max(len(starts.states) - 1)
     valid = min(local_envs, len(starts.states) - start)
     obs, _ = env.reset(ids, current)
     finished = ids >= valid
     success = torch.zeros_like(finished)
+    used_handoff = torch.zeros_like(finished)
+    handoff = BalanceHandoff(env) if cfg.balance_handoff else None
     hold = torch.zeros_like(ids)
     height = starts.states[current, 2].clone()
     for _ in range(payload["episode_steps"]):
-      obs, _, _, stood_up, timeout = env.step(model.deterministic(obs))
+      action = model.deterministic(obs)
+      if handoff is not None:
+        action, active = handoff.action(action)
+        used_handoff |= active & ~finished
+      obs, _, _, stood_up, timeout = env.step(action)
       success |= stood_up & ~finished
       hold = torch.where(finished, hold, torch.maximum(hold, env.stand_count))
       height = torch.where(
@@ -396,6 +415,7 @@ def evaluate(cfg: EvalCfg) -> None:
     passed[start : start + valid] = success[:valid]
     longest_hold[start : start + valid] = hold[:valid]
     peak_height[start : start + valid] = height[:valid]
+    handoff_reached[start : start + valid] = used_handoff[:valid]
 
   nclasses = len(starts.labels)
   success = torch.zeros(nclasses, dtype=torch.long, device=device)
@@ -406,6 +426,8 @@ def evaluate(cfg: EvalCfg) -> None:
     mask = starts.class_ids == class_id
     classes[label]["longest_stand_seconds"] = float(longest_hold[mask].max()) * 0.02
     classes[label]["mean_peak_pelvis_height_m"] = float(peak_height[mask].mean())
+    if cfg.balance_handoff:
+      classes[label]["handoff_episodes"] = int(handoff_reached[mask].sum())
   result = {
     "checkpoint": str(cfg.checkpoint),
     "start_bank": str(cfg.starts),
@@ -413,6 +435,8 @@ def evaluate(cfg: EvalCfg) -> None:
     "episode_steps": payload["episode_steps"],
     "per_pose_class": classes,
   }
+  if cfg.balance_handoff:
+    result["balance_handoff"] = True
   cfg.output.parent.mkdir(parents=True, exist_ok=True)
   with cfg.output.open("x") as stream:
     stream.write(json.dumps(result, indent=2) + "\n")
