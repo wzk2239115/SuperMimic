@@ -1,6 +1,7 @@
 """Independently replay Q1 search prefixes and validate a continuous stand-up."""
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -367,6 +368,7 @@ def replay_bridge(
   obs: Tensor,
   qpos: list[np.ndarray],
   contacts: list[np.ndarray],
+  record_action: Callable[[Tensor, Tensor], None] | None = None,
 ) -> dict:
   # Select a nearby fixed training reference from the actual physical state.
   # The sensor observation and actual actuator demand carry through unchanged.
@@ -400,7 +402,10 @@ def replay_bridge(
         break
     command = deep_support_command(teacher, anchor, tick)
     previous = zero + env.simulator.action_scale * env.simulator.last_action
-    obs, _, _, _, _ = env.step(policy(obs, command, previous))
+    action = policy(obs, command, previous)
+    if record_action is not None:
+      record_action(obs, action)
+    obs, _, _, _, _ = env.step(action)
     state = env.simulator.state()[0]
     flags = env.support_contacts[0]
     qpos.append(meter.live.qpos.copy())

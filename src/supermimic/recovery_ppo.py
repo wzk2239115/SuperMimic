@@ -1,6 +1,7 @@
 """Actor, advantage estimation, and PPO updates for Q1 recovery."""
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
@@ -145,6 +146,8 @@ def update_ppo(
   value_coefficient: float = 0.5,
   entropy_coefficient: float = 0.005,
   max_grad_norm: float = 1.0,
+  imitation_loss: Callable[[], Tensor] | None = None,
+  imitation_weight: float = 0.0,
 ) -> dict[str, float]:
   """Optimize identical-size rollouts on all ranks and average their metrics."""
   if epochs < 1 or minibatches < 1:
@@ -157,7 +160,7 @@ def update_ppo(
     raise ValueError("PPO clipping and gradient norm bounds must be positive")
   if any(
     not math.isfinite(value) or value < 0.0
-    for value in (value_coefficient, entropy_coefficient)
+    for value in (value_coefficient, entropy_coefficient, imitation_weight)
   ):
     raise ValueError("PPO loss coefficients must be finite and nonnegative")
   samples = batch.log_probs.shape
@@ -187,6 +190,7 @@ def update_ppo(
   advantage = (advantage - mean) / (mean_square - mean.square()).clamp_min(1e-8).sqrt()
 
   totals = advantage.new_zeros(6)
+  imitation_total = advantage.new_zeros(())
   parameters = tuple(model.parameters())
   group.begin_update()
   for _ in range(epochs):
@@ -215,6 +219,10 @@ def update_ppo(
         + value_coefficient * value_loss
         - entropy_coefficient * entropy_mean
       )
+      if imitation_loss is not None and imitation_weight:
+        imitation = imitation_loss()
+        loss = loss + imitation_weight * imitation
+        imitation_total += imitation.detach()
       group.require_finite(loss, "Nonfinite PPO loss")
       optimizer.zero_grad(set_to_none=True)
       loss.backward()
@@ -236,7 +244,7 @@ def update_ppo(
   group.validate_update()
   group.sum_(totals)
   metrics = (totals / (epochs * minibatches * group.world_size)).tolist()
-  return dict(
+  result = dict(
     zip(
       (
         "policy_loss",
@@ -250,3 +258,9 @@ def update_ppo(
       strict=True,
     )
   )
+  if imitation_loss is not None and imitation_weight:
+    group.sum_(imitation_total)
+    result["imitation_loss"] = float(imitation_total) / (
+      epochs * minibatches * group.world_size
+    )
+  return result

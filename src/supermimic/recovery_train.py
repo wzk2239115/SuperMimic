@@ -18,9 +18,11 @@ from supermimic.distributed import Distributed
 from supermimic.recovery_balance import BalanceHandoff, balance_demonstrations
 from supermimic.recovery_crouch import CrouchRecoveryEnv
 from supermimic.recovery_env import RecoveryEnv
+from supermimic.recovery_floor import RESET_MIXES, FloorRecoveryEnv, FloorStartSampler
 from supermimic.recovery_micro_lift import MicroLiftRecoveryEnv
 from supermimic.recovery_ppo import ActorCritic, RolloutBatch, compute_gae, update_ppo
 from supermimic.recovery_starts import RecoveryStarts
+from supermimic.recovery_token_actor import FloorActorCritic, load_demonstration
 from supermimic.robot import Q1Robot
 
 FORMAT = "q1-recovery-ppo-v1"
@@ -33,7 +35,16 @@ class TrainCfg:
   starts: Path
   output_dir: Path
   device: str = "cpu"
-  goal: Literal["stand", "crouch", "micro_lift"] = "stand"
+  goal: Literal["stand", "crouch", "micro_lift", "floor_recovery"] = "stand"
+  demonstration: Path | None = None
+  """Successful floor-to-standing teacher episode with action and token labels."""
+  imitation_updates: int = 300
+  """Supervised warm-up updates before floor-recovery PPO when a demo is supplied."""
+  imitation_batch_size: int = 256
+  imitation_weight: float = 0.15
+  """Auxiliary demonstration loss weight during floor-recovery PPO."""
+  reverse_updates: int = 500
+  """Updates to shift reset sampling from standing transitions toward random falls."""
   crouch_balance_weight: float = 0.0
   """Weight of capture-point guidance in the crouch training reward."""
   micro_lift_min_height_m: float = 0.28
@@ -107,7 +118,27 @@ def pose_counts(success: Tensor, completed: Tensor, labels: tuple[str, ...]) -> 
   }
 
 
-def build_pools(cfg: TrainCfg, starts: RecoveryStarts) -> dict[str, Tensor]:
+def policy_from_checkpoint(payload: dict, env: RecoveryEnv, device: str) -> ActorCritic:
+  architecture = (
+    FloorActorCritic if payload.get("goal") == "floor_recovery" else ActorCritic
+  )
+  model = architecture(
+    env.actor_obs_dim,
+    env.critic_obs_dim,
+    env.action_dim,
+    payload["hidden"],
+    fixed_action_std=payload.get("fixed_action_std"),
+  ).to(device)
+  model.load_state_dict(payload["model"])
+  model.eval()
+  return model
+
+
+def build_pools(
+  cfg: TrainCfg, starts: RecoveryStarts
+) -> dict[str, Tensor | FloorStartSampler]:
+  if cfg.goal == "floor_recovery":
+    return {stage: FloorStartSampler.build(starts, stage) for stage in RESET_MIXES}
   if cfg.start_class is not None:
     return {cfg.start_class: starts.pool((cfg.start_class,))}
   if cfg.goal == "micro_lift":
@@ -127,6 +158,11 @@ def build_pools(cfg: TrainCfg, starts: RecoveryStarts) -> dict[str, Tensor]:
 
 
 def stage_for(update: int, cfg: TrainCfg) -> str:
+  if cfg.goal == "floor_recovery":
+    if update > cfg.reverse_updates:
+      return "random_falls"
+    index = (update - 1) * 3 // cfg.reverse_updates
+    return ("stand_from_support", "rise_from_support", "link_floor_to_rise")[index]
   if cfg.start_class is not None:
     return cfg.start_class
   if cfg.goal == "micro_lift":
@@ -140,12 +176,18 @@ def stage_for(update: int, cfg: TrainCfg) -> str:
   return "all"
 
 
+def sample_starts(pool: Tensor | FloorStartSampler, count: int) -> Tensor:
+  if isinstance(pool, FloorStartSampler):
+    return pool.sample(count)
+  return pool[torch.randint(pool.numel(), (count,), device=pool.device)]
+
+
 @torch.no_grad()
 def rollout(
   env: RecoveryEnv,
   model: ActorCritic,
   starts: RecoveryStarts,
-  pool: Tensor,
+  pool: Tensor | FloorStartSampler,
   start_indices: Tensor,
   steps: int,
 ) -> tuple[RolloutBatch, Tensor, Tensor, Tensor]:
@@ -154,7 +196,7 @@ def rollout(
   completed = torch.zeros(len(starts.labels), dtype=torch.long, device=env.device)
   won = torch.zeros_like(completed)
   obs, critic = env.observations()
-  micro_lift = isinstance(env, MicroLiftRecoveryEnv)
+  micro_lift = isinstance(env, MicroLiftRecoveryEnv) and not env.standing_goal
   for _ in range(steps):
     action, log_prob, value = model.act(obs, critic)
     next_obs, next_critic, reward, success, timeout = env.step(action)
@@ -181,7 +223,7 @@ def rollout(
       classes = starts.class_ids[start_indices[ended]]
       completed.index_add_(0, classes, torch.ones_like(classes))
       won.index_add_(0, classes, success[ended].long())
-      replacement = pool[torch.randint(pool.numel(), ended.shape, device=env.device)]
+      replacement = sample_starts(pool, ended.numel())
       start_indices[ended] = replacement
       obs, critic = env.reset(ended, replacement)
     else:
@@ -245,6 +287,20 @@ def train(cfg: TrainCfg) -> None:
     cfg.crouch_balance_weight and cfg.goal != "crouch"
   ):
     raise ValueError("Nonzero crouch balance weight in [0,1] requires --goal crouch")
+  if cfg.demonstration is not None and cfg.goal != "floor_recovery":
+    raise ValueError("A recovery demonstration requires --goal floor_recovery")
+  if cfg.goal == "floor_recovery":
+    if cfg.init_actor or cfg.start_class:
+      raise ValueError(
+        "Floor recovery uses its own token actor and multi-pose start sampler"
+      )
+    if (
+      min(cfg.reverse_updates, cfg.imitation_updates) < 0
+      or cfg.imitation_batch_size < 1
+    ):
+      raise ValueError("Invalid floor curriculum or imitation counts")
+    if not math.isfinite(cfg.imitation_weight) or cfg.imitation_weight < 0.0:
+      raise ValueError("Imitation weight must be finite and nonnegative")
   if cfg.goal != "stand" and cfg.balance_imitation:
     raise ValueError("Use upright imitation only when training the standing goal")
   if cfg.resume and cfg.init_actor:
@@ -286,7 +342,9 @@ def train_group(
     if cfg.balance_imitation and not cfg.resume:
       balance_starts = starts.pool(("upright",))
     env_args = (robot, starts, num_envs, device, cfg.episode_steps, cfg.stand_steps)
-    if cfg.goal == "crouch":
+    if cfg.goal == "floor_recovery":
+      env = FloorRecoveryEnv(*env_args, randomize=cfg.randomize)
+    elif cfg.goal == "crouch":
       env = CrouchRecoveryEnv(
         *env_args, randomize=cfg.randomize, balance_weight=cfg.crouch_balance_weight
       )
@@ -300,7 +358,13 @@ def train_group(
       )
     else:
       env = RecoveryEnv(*env_args, randomize=cfg.randomize)
-    model = ActorCritic(
+    architecture = FloorActorCritic if cfg.goal == "floor_recovery" else ActorCritic
+    demonstration = (
+      load_demonstration(cfg.demonstration, robot, device)
+      if cfg.demonstration
+      else None
+    )
+    model = architecture(
       env.actor_obs_dim,
       env.critic_obs_dim,
       22,
@@ -343,6 +407,14 @@ def train_group(
         payload["micro_lift_balance_weight"],
       ):
         raise ValueError("Resume requires the same micro-lift objective")
+      if cfg.goal == "floor_recovery" and (
+        payload["demonstration_sha256"]
+        != (demonstration.sha256 if demonstration else None)
+        or cfg.reverse_updates != payload["reverse_updates"]
+      ):
+        raise ValueError(
+          "Resume requires the original demonstration and floor curriculum duration"
+        )
       model.load_state_dict(payload["model"])
       optimizer.load_state_dict(payload["optimizer"])
       for param_group in optimizer.param_groups:
@@ -356,6 +428,33 @@ def train_group(
         json.dumps(asdict(cfg), indent=2, default=str) + "\n"
       )
   group.broadcast_parameters([model])
+  auxiliary_loss = None
+  if demonstration is not None:
+    assert isinstance(model, FloorActorCritic)
+
+    def sample_imitation_loss() -> Tensor:
+      return model.fit_demonstration_loss(
+        *demonstration.sample(cfg.imitation_batch_size)
+      )
+
+    auxiliary_loss = sample_imitation_loss
+    if not cfg.resume:
+      parameters = tuple(model.actor.parameters())
+      for step in range(cfg.imitation_updates):
+        group.begin_update()
+        loss = sample_imitation_loss()
+        group.require_finite(loss, "Nonfinite floor demonstration loss")
+        optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        group.average_gradients(parameters)
+        grad_norm = torch.nn.utils.clip_grad_norm_(parameters, 1.0)
+        group.require_finite(grad_norm, "Nonfinite demonstration gradient")
+        group.validate_update()
+        optimizer.step()
+        if step == 0 or (step + 1) % 100 == 0 or step + 1 == cfg.imitation_updates:
+          value = group.mean([float(loss.detach())])[0]
+          if group.main:
+            print(json.dumps({"imitation_update": step + 1, "loss": value}), flush=True)
   if cfg.balance_imitation and not cfg.resume:
     with group.checked("collect upright balance demonstrations"):
       demo_obs, demo_actions = balance_demonstrations(
@@ -382,14 +481,22 @@ def train_group(
     pool = pools[phase]
     with group.checked("collect recovery rollout"):
       if phase != stage:
-        selected = pool[torch.randint(pool.numel(), (num_envs,), device=device)]
-        env.reset(ids, selected)
+        if stage is None or cfg.goal != "floor_recovery":
+          selected = sample_starts(pool, num_envs)
+          env.reset(ids, selected)
         stage = phase
       batch, success, completed, reward = rollout(
         env, model, starts, pool, selected, cfg.rollout_steps
       )
     stats = update_ppo(
-      model, optimizer, batch, group, epochs=cfg.epochs, minibatches=cfg.minibatches
+      model,
+      optimizer,
+      batch,
+      group,
+      epochs=cfg.epochs,
+      minibatches=cfg.minibatches,
+      imitation_loss=auxiliary_loss,
+      imitation_weight=cfg.imitation_weight,
     )
     group.sum_(success)
     group.sum_(completed)
@@ -422,6 +529,16 @@ def train_group(
               "format": FORMAT,
               "asset_sha256": robot.asset_sha256,
               "starts_sha256": starts_digest,
+              **(
+                {
+                  "demonstration_sha256": demonstration.sha256
+                  if demonstration
+                  else None,
+                  "reverse_updates": cfg.reverse_updates,
+                }
+                if cfg.goal == "floor_recovery"
+                else {}
+              ),
               "update": update,
               "goal": cfg.goal,
               "crouch_balance_weight": cfg.crouch_balance_weight,
@@ -455,7 +572,12 @@ def _save_successful_rollouts(
   results = []
   steps = successful_steps.tolist()
   data = torch.stack(positions).cpu().numpy()
-  name = {"stand": "standing", "crouch": "crouch", "micro_lift": "micro_lift"}[goal]
+  name = {
+    "stand": "standing",
+    "floor_recovery": "standing",
+    "crouch": "crouch",
+    "micro_lift": "micro_lift",
+  }[goal]
   step_key = f"first_sustained_{name}_step"
   for world, success_step in enumerate(steps):
     if success_step < env.stand_steps:
@@ -520,14 +642,12 @@ def evaluate(cfg: EvalCfg) -> None:
       max_height_m=payload["micro_lift_max_height_m"],
       balance_weight=payload["micro_lift_balance_weight"],
     )
+  elif goal == "floor_recovery":
+    env = FloorRecoveryEnv(*env_args)
   else:
     env_class = CrouchRecoveryEnv if goal == "crouch" else RecoveryEnv
     env = env_class(*env_args)
-  model = ActorCritic(env.actor_obs_dim, env.critic_obs_dim, 22, payload["hidden"]).to(
-    device
-  )
-  model.load_state_dict(payload["model"])
-  model.eval()
+  model = policy_from_checkpoint(payload, env, device)
   ids = torch.arange(local_envs, device=device)
   passed = torch.zeros(len(starts.states), dtype=torch.bool, device=device)
   longest_hold = torch.zeros_like(passed, dtype=torch.long)

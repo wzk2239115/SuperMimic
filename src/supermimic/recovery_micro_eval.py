@@ -3,7 +3,8 @@
 import json
 import math
 from collections import Counter
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Literal
 
@@ -33,9 +34,12 @@ class Config:
   robot_xml: Path
   starts: Path
   candidate: Path
-  heldout: Path
   checkpoint: Path
   output: Path
+  heldout: Path | None = None
+  auto_handoff: bool = False
+  basin_steps: int = 10
+  demo_output: Path | None = None
   candidate_row: int = 0
   deep_starts: Path | None = None
   deep_checkpoint: Path | None = None
@@ -48,6 +52,74 @@ class Config:
   sample_seed: int | None = None
 
 
+@dataclass
+class Demonstration:
+  """Aligned pre-step state and the exact latent command sent to this simulator."""
+
+  env: MicroLiftRecoveryEnv
+  meter: SupportMeter
+  qpos: list[np.ndarray] = field(default_factory=list)
+  qvel: list[np.ndarray] = field(default_factory=list)
+  joint_targets: list[np.ndarray] = field(default_factory=list)
+  observations: list[np.ndarray] = field(default_factory=list)
+  actions: list[np.ndarray] = field(default_factory=list)
+  phases: list[int] = field(default_factory=list)
+
+  def record(self, phase: int, obs: torch.Tensor, action: torch.Tensor) -> None:
+    target = current_target(self.env)
+    self.qpos.append(self.meter.live.qpos.copy())
+    self.qvel.append(self.meter.live.qvel.copy())
+    self.joint_targets.append(target.numpy().copy())
+    self.observations.append(obs[0].numpy().copy())
+    self.actions.append(action[0].numpy().copy())
+    self.phases.append(phase)
+
+  def save(
+    self, path: Path, candidate: Candidate, cfg: Config, stand_dwell: int
+  ) -> None:
+    phases = np.asarray(self.phases, dtype=np.int32)
+    names = np.asarray(["prefix", "micro_lift", "stand"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("xb") as stream:
+      np.savez_compressed(
+        stream,
+        qpos=np.stack(self.qpos),
+        qvel=np.stack(self.qvel),
+        joint_target_rad=np.stack(self.joint_targets),
+        actor_obs=np.stack(self.observations),
+        actions=np.stack(self.actions),
+        phase_ids=phases,
+        pose_class=names[phases],
+        robot_name="q1_v3",
+        root_quat_order="wxyz",
+        fps=50.0,
+        robot_joint_names=np.asarray(self.env.robot.joint_names),
+        asset_sha256=self.env.robot.asset_sha256,
+        stand_passed=True,
+        consecutive_standing_steps=stand_dwell,
+        sample_alignment="pre_action",
+        handoff_mode="live_support" if cfg.auto_handoff else "source_window",
+        source_candidate=str(candidate.source),
+        source_candidate_row=candidate.row,
+        source_start_index=candidate.start_index,
+        source_starts_sha256=digest(cfg.starts),
+        source_candidate_sha256=digest(candidate.source),
+        micro_checkpoint_sha256=digest(cfg.checkpoint),
+        deep_checkpoint_sha256=digest(cfg.deep_checkpoint)
+        if cfg.deep_checkpoint
+        else "",
+      )
+
+
+def current_target(env: MicroLiftRecoveryEnv) -> torch.Tensor:
+  robot = env.robot
+  return (
+    robot.default_q
+    + env.simulator.context[0, robot.context_layout.motor_offset]
+    + env.simulator.action_scale * env.simulator.last_action[0]
+  )
+
+
 def support_metrics(meter: SupportMeter) -> dict:
   sample = asdict(meter.read())
   transform = meter.scratch.xmat[meter.torso].reshape(3, 3)
@@ -57,10 +129,21 @@ def support_metrics(meter: SupportMeter) -> dict:
   return sample
 
 
-def heldout_steps(path: Path, candidate: Candidate, limit: int) -> list[int]:
+@dataclass(frozen=True)
+class ReferenceStep:
+  step: int
+  row: int
+  qpos: np.ndarray
+  qvel: np.ndarray
+  joint_target: torch.Tensor
+
+
+def heldout_steps(path: Path, candidate: Candidate, limit: int) -> list[ReferenceStep]:
   with np.load(path, allow_pickle=False) as archive:
     steps = archive["source_steps"]
-    count = len(archive["qpos"])
+    qpos, qvel = archive["qpos"], archive["qvel"]
+    targets = torch.from_numpy(archive["joint_target_rad"]).float()
+    count = len(qpos)
     if (
       archive["fps"].item() != 50
       or archive["source_candidate_row"].item() != candidate.row
@@ -78,9 +161,12 @@ def heldout_steps(path: Path, candidate: Candidate, limit: int) -> list[int]:
     raise ValueError(
       f"{path}: expected distinct source steps inside the candidate prefix"
     )
-  ordered = np.sort(steps)
-  selected = np.linspace(0, len(ordered) - 1, min(limit, len(ordered)), dtype=int)
-  return [int(ordered[index]) for index in selected]
+  rows = np.argsort(steps)
+  selected = rows[np.linspace(0, count - 1, min(limit, count), dtype=int)]
+  return [
+    ReferenceStep(int(steps[row]), int(row), qpos[row], qvel[row], targets[row])
+    for row in selected
+  ]
 
 
 def failed_subgates(
@@ -122,30 +208,56 @@ def run(cfg: Config) -> None:
     raise ValueError(
       "Provide both deep-starts and deep-checkpoint to evaluate standing"
     )
+  if cfg.auto_handoff and (cfg.heldout is not None or cfg.start_mode != "replay"):
+    raise ValueError(
+      "Automatic handoff runs live from --starts; omit --heldout and use replay"
+    )
+  if cfg.basin_steps < 1:
+    raise ValueError("The support-handoff dwell must be positive")
+  if cfg.demo_output is not None:
+    if (
+      cfg.deep_checkpoint is None
+      or cfg.start_mode != "replay"
+      or cfg.sample_seed is not None
+    ):
+      raise ValueError(
+        "Demonstrations require deterministic continuous replay and the standing teacher"
+      )
+    if not cfg.auto_handoff and cfg.max_starts != 1:
+      raise ValueError(
+        "Export one demonstration at a time with --max-starts 1 or --auto-handoff"
+      )
+    if cfg.demo_output.resolve() == cfg.output.resolve() or cfg.demo_output.exists():
+      raise FileExistsError(cfg.demo_output)
   if cfg.output.exists():
     raise FileExistsError(cfg.output)
   torch.set_num_threads(cfg.cpu_threads)
   robot = Q1Robot(cfg.robot_xml).to("cpu")
   starts = RecoveryStarts.load(cfg.starts, robot, "cpu")
-  heldout = RecoveryStarts.load(cfg.heldout, robot, "cpu")
-  if heldout.joint_targets is None:
-    raise ValueError("Held-out source states must include captured actuator targets")
-  heldout_targets = heldout.joint_targets
   candidates = load_candidates((cfg.candidate,), starts, robot)
   candidate = next((c for c in candidates if c.row == cfg.candidate_row), None)
   if candidate is None:
     raise ValueError(
       f"Candidate row {cfg.candidate_row} does not exist in {cfg.candidate}"
     )
-  steps = heldout_steps(cfg.heldout, candidate, cfg.max_starts)
-  with np.load(cfg.heldout, allow_pickle=False) as archive:
-    heldout_qvel = archive["qvel"].copy()
-    step_rows = {int(step): row for row, step in enumerate(archive["source_steps"])}
+  trials: list[ReferenceStep | None] = [None]
+  reset_bank = starts
+  if cfg.heldout is not None:
+    reference = RecoveryStarts.load(cfg.heldout, robot, "cpu")
+    if reference.joint_targets is None:
+      raise ValueError("Held-out source states must include captured actuator targets")
+    if cfg.start_mode == "reset":
+      reset_bank = reference
+    trials = list(heldout_steps(cfg.heldout, candidate, cfg.max_starts))
+  elif not cfg.auto_handoff:
+    raise ValueError("Supply --heldout to evaluate a window, or select --auto-handoff")
 
   payload = checkpoint_on(cfg.checkpoint, robot, "cpu")
   if payload.get("goal") != "micro_lift":
     raise ValueError("Expected a micro_lift recovery checkpoint")
-  training_bank = payload["starts_sha256"] == digest(cfg.heldout)
+  training_bank = cfg.heldout is not None and payload["starts_sha256"] == digest(
+    cfg.heldout
+  )
   if training_bank and not cfg.allow_training_bank:
     raise ValueError(
       "Use a held-out bank or pass --allow-training-bank for diagnostics"
@@ -156,7 +268,7 @@ def run(cfg: Config) -> None:
     raise ValueError("Invalid micro-lift dwell or phase limit in checkpoint")
   env = MicroLiftRecoveryEnv(
     robot,
-    starts if cfg.start_mode == "replay" else heldout,
+    reset_bank,
     1,
     "cpu",
     episode_steps=len(candidate.actions) + phase_limit + 1500,
@@ -194,32 +306,46 @@ def run(cfg: Config) -> None:
     cfg.trace_dir.mkdir(parents=True, exist_ok=False)
   results = []
   ids = torch.zeros(1, dtype=torch.long)
-  for step in steps:
+  for trial in trials:
     env.standing_goal = True
-    row = step_rows[step]
-    prefix_steps = step if cfg.start_mode == "replay" else 0
-    reset_index = candidate.start_index if cfg.start_mode == "replay" else row
+    reset_index = (
+      trial.row
+      if cfg.start_mode == "reset" and trial is not None
+      else candidate.start_index
+    )
     obs, _ = env.reset(ids, torch.tensor([reset_index]))
     qpos = [meter.live.qpos.copy()]
     contacts = [env._active_contacts()[0].numpy().copy()]
-    for action in candidate.actions[:prefix_steps]:
+    demo = Demonstration(env, meter) if cfg.demo_output is not None else None
+    limit = len(candidate.actions) if trial is None else trial.step
+    if cfg.start_mode == "reset":
+      limit = 0
+    basin_dwell = 0
+    triggered = False
+    for action in candidate.actions[:limit]:
+      if demo is not None:
+        demo.record(0, obs, action[None])
       obs, _, _, _, _ = env.step(action[None])
       qpos.append(meter.live.qpos.copy())
       contacts.append(env.support_contacts[0].numpy().copy())
-    if cfg.start_mode == "replay" and not (
-      np.allclose(qpos[-1], heldout.states[row, :29].numpy(), rtol=0, atol=2e-6)
-      and np.allclose(meter.live.qvel, heldout_qvel[row], rtol=0, atol=2e-5)
-    ):
-      raise ValueError(
-        f"Held-out state does not match CPU prefix replay at step {step}"
-      )
-    target = (
-      robot.default_q
-      + env.simulator.context[0, robot.context_layout.motor_offset]
-      + env.simulator.action_scale * env.simulator.last_action[0]
-    )
-    if not torch.allclose(target, heldout_targets[row], rtol=0, atol=2e-6):
-      raise ValueError(f"Held-out actuator target does not match prefix step {step}")
+      if cfg.auto_handoff:
+        sample = meter.read()
+        basin_dwell = basin_dwell + 1 if sample.in_basin(cfg.capture_margin_m) else 0
+        if basin_dwell == cfg.basin_steps:
+          triggered = True
+          break
+    prefix_steps = len(qpos) - 1
+    step = trial.step if trial is not None else prefix_steps
+    if trial is not None:
+      if cfg.start_mode == "replay" and not (
+        np.allclose(qpos[-1], trial.qpos, rtol=0, atol=2e-6)
+        and np.allclose(meter.live.qvel, trial.qvel, rtol=0, atol=2e-5)
+      ):
+        raise ValueError(
+          f"Held-out state does not match CPU prefix replay at step {step}"
+        )
+      if not torch.allclose(current_target(env), trial.joint_target, rtol=0, atol=2e-6):
+        raise ValueError(f"Held-out actuator target does not match prefix step {step}")
     source_support = support_metrics(meter)
     env.standing_goal = False
     env.stand_count.zero_()
@@ -237,11 +363,16 @@ def run(cfg: Config) -> None:
     if cfg.sample_seed is not None:
       # A given source step uses the same noise in reset and continuous replay.
       generator = torch.Generator().manual_seed((cfg.sample_seed + step) % (1 << 64))
-    status = "phase_timeout"
-    for tick in range(1, phase_limit + 1):
+    start_lift = not cfg.auto_handoff or triggered
+    status = "phase_timeout" if start_lift else "no_support_handoff"
+    micro_steps = 0
+    for tick in range(1, (phase_limit if start_lift else 0) + 1):
+      micro_steps = tick
       action = learner.deterministic(obs)
       if action_std is not None:
         action = action + action_std * torch.randn(action.shape, generator=generator)
+      if demo is not None:
+        demo.record(1, obs, action)
       obs, _, _, _, _ = env.step(action)
       sample = meter.read()
       floor = env.support_contacts[0].numpy().copy()
@@ -282,7 +413,6 @@ def run(cfg: Config) -> None:
       if trailing >= goal_steps:
         status = "goal_passed"
         break
-    micro_steps = tick
     micro_passed = status == "goal_passed"
     result = {
       "source_step": step,
@@ -300,7 +430,7 @@ def run(cfg: Config) -> None:
       "longest_supported_in_band_steps": longest_in_band,
       "failed_in_band_subgates": dict(failures),
       "peak_micro_lift_pelvis_height_m": peak_height,
-      "peak_bilateral_pelvis_height_m": supported_peak_height,
+      "peak_bilateral_pelvis_height_m": supported_peak_height if start_lift else None,
       "first_micro_lift_contact_loss_step": first_contact_loss,
       "first_micro_lift_contact_loss_side": first_loss_side,
       "first_micro_lift_loss_had_nonfoot_contact": first_loss_has_nonfoot,
@@ -309,13 +439,30 @@ def run(cfg: Config) -> None:
       "stand_attempted": False,
       "stand_passed": False,
     }
+    if cfg.auto_handoff:
+      result["handoff_step"] = step if triggered else None
+      result["prefix_steps"] = prefix_steps
     if micro_passed and teacher is not None and deep_policy is not None:
       env.standing_goal = True
       env.stand_count.zero_()
       result["stand_attempted"] = True
       result.update(
-        replay_bridge(env, meter, teacher, deep_policy, obs, qpos, contacts)
+        replay_bridge(
+          env,
+          meter,
+          teacher,
+          deep_policy,
+          obs,
+          qpos,
+          contacts,
+          partial(demo.record, 2) if demo is not None else None,
+        )
       )
+    if demo is not None and cfg.demo_output is not None and result["stand_passed"]:
+      if len(demo.actions) != len(qpos) - 1:
+        raise RuntimeError("Demonstration does not span the continuous rollout")
+      demo.save(cfg.demo_output, candidate, cfg, result["consecutive_standing_steps"])
+      result["demo_output"] = str(cfg.demo_output)
     if cfg.trace_dir is not None:
       trace = cfg.trace_dir / f"source_step_{step:03d}.npz"
       with trace.open("xb") as stream:
@@ -354,8 +501,12 @@ def run(cfg: Config) -> None:
     "candidate_row": candidate.row,
     "original_start_index": candidate.start_index,
     "original_start_class": starts.labels[int(starts.class_ids[candidate.start_index])],
-    "heldout_bank": str(cfg.heldout),
-    "holdout_kind": "training_bank_diagnostic"
+    "auto_handoff": cfg.auto_handoff,
+    "required_basin_steps": cfg.basin_steps if cfg.auto_handoff else None,
+    "heldout_bank": str(cfg.heldout) if cfg.heldout is not None else None,
+    "holdout_kind": "single_source_online_handoff"
+    if cfg.auto_handoff
+    else "training_bank_diagnostic"
     if training_bank
     else "temporally_separated_steps_of_same_candidate",
     "start_mode": cfg.start_mode,
@@ -383,7 +534,12 @@ def run(cfg: Config) -> None:
     "failed_in_band_subgates": dict(all_failures),
     "contact_loss_by_side": dict(contact_loss_by_side),
     "best_supported_peak_pelvis_height_m": max(
-      x["peak_bilateral_pelvis_height_m"] for x in results
+      (
+        x["peak_bilateral_pelvis_height_m"]
+        for x in results
+        if x["peak_bilateral_pelvis_height_m"] is not None
+      ),
+      default=None,
     ),
     "contact_loss_episodes": sum(
       x["first_micro_lift_contact_loss_step"] is not None for x in results

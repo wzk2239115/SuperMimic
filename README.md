@@ -428,3 +428,27 @@ CPU 复核从原始倒地状态连续重放到每个留出时刻，再接上新�
 bash tools/diagnose_q1_micro_lift.sh /path/to/a6000/venv/bin/python \
   /path/to/q1-micro-lift-run /path/to/q1-roll-search-run /path/to/q1-deep-support-run
 ```
+
+### 八卡训练 Q1 从不同卧姿起身
+
+在八张 A6000 所在的 JupyterLab 终端用已有的训练 Python 启动。三个输入目录是此前
+产生成功仰卧轨迹的实验目录，里面分别有翻身候选、抬升 checkpoint 和站立控制参考。
+
+```sh
+/path/to/.venv-a6000/bin/python -u tools/run_q1_floor_8gpu.py \
+  --roll-run /path/to/q1-roll-search-run \
+  --micro-run /path/to/q1-micro-lift-run \
+  --deep-run /path/to/q1-deep-support-run --hours 1
+```
+
+启动器先在 CPU 上连续重放仰卧示范，通过站稳验收后导出每拍的观察和关节指令。
+也可用 `--demo /path/to/demonstration.npz` 复用此前导出的示范。新策略在 50 Hz 下
+使用关节位置、速度、IMU 和上一拍指令选择三个技能之一，输出 22 个关节的目标增量。
+PPO 从示范中间状态和独立生成的倒地状态采样，逐渐把倒地起点占比提高到 80%。
+预设使用 8 张卡、共 2048 个仿真环境，训练起点含 384 个停稳的随机卧姿。
+
+终端会打印实验目录。首个 checkpoint 开始用独立的 12 个卧姿验证，训练进程可同时继续。
+训练预算到期后按验证结果选模型，最后在另外 48 个卧姿上各运行一次。准备和 CPU 测试
+另计时间。查看 `test.json` 的 `stand_passed`、`per_pose_class` 和各条 `failure`。
+通过要求双脚承重、膝部伸展、骨盆超过 0.40 米、躯干直立且速度达标，连续保持 2 秒。
+`test-traces/` 保存成功回放和每类的一个样例。独立测试使用 Q1 的平地 MuJoCo 模型。

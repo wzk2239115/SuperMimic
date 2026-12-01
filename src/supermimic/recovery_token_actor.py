@@ -1,0 +1,170 @@
+"""Proprioceptive skill selection and joint control for Q1 floor recovery."""
+
+import hashlib
+import math
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import torch
+from torch import Tensor, nn
+from torch.nn import functional as F
+
+from supermimic.recovery_ppo import ActorCritic
+from supermimic.robot import Q1Robot
+
+PHASE_NAMES = ("prefix", "micro", "stand")
+
+
+class TokenHeads(nn.Module):
+  def __init__(self, obs_dim: int, hidden: int, action_dim: int):
+    super().__init__()
+    self.features = nn.Sequential(
+      nn.Linear(obs_dim, hidden), nn.ELU(), nn.Linear(hidden, hidden), nn.ELU()
+    )
+    self.router = nn.Linear(hidden, len(PHASE_NAMES))
+    self.experts = nn.Linear(hidden, len(PHASE_NAMES) * action_dim)
+    for layer in (self.router, self.experts):
+      nn.init.orthogonal_(layer.weight, gain=0.01)
+      nn.init.zeros_(layer.bias)
+
+  def forward(self, obs: Tensor) -> tuple[Tensor, Tensor]:
+    hidden = self.features(obs)
+    return self.router(hidden), self.experts(hidden).unflatten(
+      -1, (len(PHASE_NAMES), -1)
+    )
+
+
+class FloorActorCritic(ActorCritic):
+  def __init__(
+    self,
+    obs_dim: int,
+    privileged_dim: int,
+    action_dim: int,
+    hidden: int = 128,
+    *,
+    fixed_action_std: float | None = None,
+  ):
+    super().__init__(
+      obs_dim, privileged_dim, action_dim, hidden, fixed_action_std=fixed_action_std
+    )
+    self.actor = TokenHeads(obs_dim, hidden, action_dim)
+
+  @staticmethod
+  def _select(means: Tensor, tokens: Tensor) -> Tensor:
+    indices = tokens[..., None, None].expand(*tokens.shape, 1, means.size(-1))
+    return means.gather(-2, indices).squeeze(-2)
+
+  def token_ids(self, obs: Tensor) -> Tensor:
+    return self.actor.router(self.actor.features(obs)).argmax(dim=-1)
+
+  def deterministic(self, obs: Tensor) -> Tensor:
+    logits, means = self.actor(obs)
+    return self._select(means, logits.argmax(dim=-1))
+
+  def _mixture_log_prob(
+    self, logits: Tensor, means: Tensor, actions: Tensor, log_std: Tensor
+  ) -> Tensor:
+    z = (actions.unsqueeze(-2) - means) * (-log_std).exp()
+    scores = logits.log_softmax(-1) + self._log_prob(z, log_std)
+    return torch.logsumexp(scores, dim=-1)
+
+  @torch.no_grad()
+  def act(self, obs: Tensor, privileged: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+    logits, means = self.actor(obs)
+    # Independent Gumbel noise samples the categorical router on device.
+    tokens = (logits - torch.empty_like(logits).exponential_().log()).argmax(-1)
+    selected = self._select(means, tokens)
+    log_std = self._action_log_std()
+    actions = selected + log_std.exp() * torch.randn_like(selected)
+    return (
+      actions,
+      self._mixture_log_prob(logits, means, actions, log_std),
+      self.value(privileged),
+    )
+
+  def evaluate(
+    self, obs: Tensor, privileged: Tensor, actions: Tensor
+  ) -> tuple[Tensor, Tensor, Tensor]:
+    logits, means = self.actor(obs)
+    log_std = self._action_log_std()
+    # The rollout stores the executed continuous latent. PPO scores its marginal
+    # over tokens, exactly the distribution from which act() sampled it.
+    log_prob = self._mixture_log_prob(logits, means, actions, log_std)
+    # Conditional Gaussian entropy regularizes motor exploration; categorical
+    # uncertainty would also reward ambiguity between identical experts.
+    entropy = (log_std + 0.5 * (1.0 + math.log(2 * math.pi))).sum()
+    return log_prob, entropy.expand_as(log_prob), self.value(privileged)
+
+  def fit_demonstration_loss(
+    self, obs: Tensor, actions: Tensor, tokens: Tensor
+  ) -> Tensor:
+    logits, means = self.actor(obs)
+    expert = self._select(means, tokens)
+    # tanh(latent) is proportional to the physical per-tick joint target change.
+    return F.cross_entropy(logits, tokens) + F.mse_loss(expert.tanh(), actions.tanh())
+
+
+@dataclass(frozen=True)
+class Demonstration:
+  observations: Tensor
+  actions: Tensor
+  phase_rows: tuple[Tensor, ...]
+  sha256: str
+
+  def sample(self, size: int) -> tuple[Tensor, Tensor, Tensor]:
+    # A long stand segment must not crowd the short lift out of BC minibatches.
+    device = self.actions.device
+    per_phase, extra = divmod(size, len(self.phase_rows))
+    indices_by_phase, labels = [], []
+    for phase, rows in enumerate(self.phase_rows):
+      count = per_phase + int(phase < extra)
+      draw = torch.randint(len(rows), (count,), device=device)
+      indices_by_phase.append(rows[draw])
+      labels.append(torch.full_like(draw, phase))
+    indices = torch.cat(indices_by_phase)
+    tokens = torch.cat(labels)
+    return self.observations[indices], self.actions[indices], tokens
+
+
+def load_demonstration(path: Path, robot: Q1Robot, device: str) -> Demonstration:
+  with path.open("rb") as stream:
+    sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
+    stream.seek(0)
+    with np.load(stream, allow_pickle=False) as demo:
+      if (
+        demo["asset_sha256"].item() != robot.asset_sha256
+        or tuple(demo["robot_joint_names"].tolist()) != robot.joint_names
+        or demo["robot_name"].item() != "q1_v3"
+        or demo["root_quat_order"].item() != "wxyz"
+        or demo["sample_alignment"].item() != "pre_action"
+        or demo["consecutive_standing_steps"].item() < 100
+        or demo["fps"].item() != 50
+        or demo["stand_passed"].item() is not True
+      ):
+        raise ValueError("Expected a successful aligned 50 Hz Q1 demonstration")
+      obs = np.asarray(demo["actor_obs"], dtype=np.float32)
+      actions = np.asarray(demo["actions"], dtype=np.float32)
+      phases = demo["phase_ids"]
+  if (
+    obs.shape != (len(phases), robot.obs_dim)
+    or actions.shape != (len(phases), robot.model.nu)
+    or not np.isfinite(obs).all()
+    or not np.isfinite(actions).all()
+    or phases.ndim != 1
+    or phases.dtype.kind not in "iu"
+    or not np.array_equal(np.unique(phases), np.arange(len(PHASE_NAMES)))
+    or np.any(phases[1:] < phases[:-1])
+  ):
+    raise ValueError(
+      "Expected finite, aligned roll/lift/stand observation-action samples"
+    )
+  return Demonstration(
+    torch.from_numpy(obs).to(device),
+    torch.from_numpy(actions).to(device),
+    tuple(
+      torch.from_numpy(np.flatnonzero(phases == i)).to(device)
+      for i in range(len(PHASE_NAMES))
+    ),
+    sha256,
+  )
