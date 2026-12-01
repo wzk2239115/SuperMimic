@@ -2,8 +2,10 @@
 
 import json
 import math
+from collections import Counter
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 import torch
@@ -11,10 +13,12 @@ import tyro
 
 from supermimic.recovery_bridge_eval import (
   Candidate,
+  Support,
   SupportMeter,
   load_candidates,
   replay_bridge,
 )
+from supermimic.recovery_crouch import _crouch_features
 from supermimic.recovery_deep_distill import digest, load_deep_support_policy
 from supermimic.recovery_deep_teacher import DeepSupportTeacher
 from supermimic.recovery_micro_lift import MicroLiftRecoveryEnv
@@ -39,6 +43,9 @@ class Config:
   max_starts: int = 6
   cpu_threads: int = 3
   capture_margin_m: float = 0.005
+  start_mode: Literal["replay", "reset"] = "replay"
+  allow_training_bank: bool = False
+  sample_seed: int | None = None
 
 
 def support_metrics(meter: SupportMeter) -> dict:
@@ -76,6 +83,35 @@ def heldout_steps(path: Path, candidate: Candidate, limit: int) -> list[int]:
   return [int(ordered[index]) for index in selected]
 
 
+def failed_subgates(
+  env: MicroLiftRecoveryEnv,
+  sample: Support,
+  supported: bool,
+  capture_margin_m: float,
+) -> dict[str, int]:
+  state = env.simulator.state()
+  _, upright, _ = _crouch_features(env, state)
+  forward, lateral, width, _ = env._balance_metrics(state)
+  loads = env.foot_load_bw[0]
+  return {
+    "bilateral_only_contact": int(not supported),
+    "torso_upright": int(upright[0] < 0.88),
+    "root_linear_speed": int(state[0, 29:32].norm() > 0.14),
+    "root_angular_speed": int(state[0, 32:35].norm() > 0.35),
+    "joint_speed": int(state[0, 35:57].abs().max() > 0.80),
+    "approximate_feet_geometry": int(
+      (forward[0].abs() > 0.065)
+      | (lateral[0].abs() > (0.40 * width[0]).clamp(max=0.045))
+      | (width[0] < 0.06)
+    ),
+    "training_foot_load": int((loads.min() < 0.10) | (loads.sum() < 0.65)),
+    "actual_foot_load": int(not sample.loaded),
+    "actual_capture_margin": int(
+      sample.capture_margin_m is None or sample.capture_margin_m < capture_margin_m
+    ),
+  }
+
+
 @torch.no_grad()
 def run(cfg: Config) -> None:
   if cfg.max_starts < 1 or cfg.cpu_threads < 1 or cfg.candidate_row < 0:
@@ -109,15 +145,18 @@ def run(cfg: Config) -> None:
   payload = checkpoint_on(cfg.checkpoint, robot, "cpu")
   if payload.get("goal") != "micro_lift":
     raise ValueError("Expected a micro_lift recovery checkpoint")
-  if payload["starts_sha256"] == digest(cfg.heldout):
-    raise ValueError("Use a source-step bank that was held out from PPO training")
+  training_bank = payload["starts_sha256"] == digest(cfg.heldout)
+  if training_bank and not cfg.allow_training_bank:
+    raise ValueError(
+      "Use a held-out bank or pass --allow-training-bank for diagnostics"
+    )
   phase_limit = int(payload["episode_steps"])
   goal_steps = int(payload["stand_steps"])
   if not 1 <= goal_steps <= phase_limit:
     raise ValueError("Invalid micro-lift dwell or phase limit in checkpoint")
   env = MicroLiftRecoveryEnv(
     robot,
-    starts,
+    starts if cfg.start_mode == "replay" else heldout,
     1,
     "cpu",
     episode_steps=len(candidate.actions) + phase_limit + 1500,
@@ -126,9 +165,17 @@ def run(cfg: Config) -> None:
     max_height_m=float(payload["micro_lift_max_height_m"]),
     balance_weight=float(payload["micro_lift_balance_weight"]),
   )
-  learner = ActorCritic(env.actor_obs_dim, env.critic_obs_dim, 22, payload["hidden"])
+  fixed_action_std = payload.get("fixed_action_std")
+  learner = ActorCritic(
+    env.actor_obs_dim,
+    env.critic_obs_dim,
+    env.action_dim,
+    payload["hidden"],
+    fixed_action_std=fixed_action_std,
+  )
   learner.load_state_dict(payload["model"])
   learner.eval()
+  action_std = learner._action_log_std().exp() if cfg.sample_seed is not None else None
   meter = SupportMeter(env)
   teacher = deep_policy = None
   if cfg.deep_starts is not None and cfg.deep_checkpoint is not None:
@@ -149,15 +196,17 @@ def run(cfg: Config) -> None:
   ids = torch.zeros(1, dtype=torch.long)
   for step in steps:
     env.standing_goal = True
-    obs, _ = env.reset(ids, torch.tensor([candidate.start_index]))
+    row = step_rows[step]
+    prefix_steps = step if cfg.start_mode == "replay" else 0
+    reset_index = candidate.start_index if cfg.start_mode == "replay" else row
+    obs, _ = env.reset(ids, torch.tensor([reset_index]))
     qpos = [meter.live.qpos.copy()]
     contacts = [env._active_contacts()[0].numpy().copy()]
-    for action in candidate.actions[:step]:
+    for action in candidate.actions[:prefix_steps]:
       obs, _, _, _, _ = env.step(action[None])
       qpos.append(meter.live.qpos.copy())
       contacts.append(env.support_contacts[0].numpy().copy())
-    row = step_rows[step]
-    if not (
+    if cfg.start_mode == "replay" and not (
       np.allclose(qpos[-1], heldout.states[row, :29].numpy(), rtol=0, atol=2e-6)
       and np.allclose(meter.live.qvel, heldout_qvel[row], rtol=0, atol=2e-5)
     ):
@@ -175,29 +224,55 @@ def run(cfg: Config) -> None:
     env.standing_goal = False
     env.stand_count.zero_()
     trailing = longest = 0
+    in_band = supported_in_band = band_trailing = longest_in_band = 0
+    longest_training_goal = 0
+    failures: Counter[str] = Counter()
     peak_height = float(qpos[-1][2])
     supported_peak_height = peak_height
     first_contact_loss = None
+    first_loss_side = None
+    first_loss_nonfoot: tuple[str, ...] = ()
+    first_loss_has_nonfoot = False
+    generator = None
+    if cfg.sample_seed is not None:
+      # A given source step uses the same noise in reset and continuous replay.
+      generator = torch.Generator().manual_seed((cfg.sample_seed + step) % (1 << 64))
     status = "phase_timeout"
     for tick in range(1, phase_limit + 1):
-      obs, _, _, _, _ = env.step(learner.deterministic(obs))
+      action = learner.deterministic(obs)
+      if action_std is not None:
+        action = action + action_std * torch.randn(action.shape, generator=generator)
+      obs, _, _, _, _ = env.step(action)
       sample = meter.read()
       floor = env.support_contacts[0].numpy().copy()
       qpos.append(meter.live.qpos.copy())
       contacts.append(floor)
       peak_height = max(peak_height, sample.height_m)
-      if (
-        not floor[:2].all()
-        or floor[2]
-        or sample.other_contacts
-        or min(sample.foot_load_bw) <= 0
-      ):
+      missing = (~floor[:2]) | (np.asarray(sample.foot_load_bw) <= 0)
+      nonfoot = bool(floor[2]) or bool(sample.other_contacts)
+      supported = not missing.any() and not nonfoot
+      in_height_band = env.min_height_m <= sample.height_m <= env.max_height_m
+      training_goal = int(env.stand_count[0])
+      longest_training_goal = max(longest_training_goal, training_goal)
+      if in_height_band:
+        in_band += 1
+        supported_in_band += int(supported)
+        failures.update(failed_subgates(env, sample, supported, cfg.capture_margin_m))
+      band_trailing = band_trailing + 1 if in_height_band and supported else 0
+      longest_in_band = max(longest_in_band, band_trailing)
+      if not supported:
         first_contact_loss = tick
+        if missing.all():
+          first_loss_side = "both"
+        elif missing.any():
+          first_loss_side = "left" if missing[0] else "right"
+        first_loss_nonfoot = sample.other_contacts
+        first_loss_has_nonfoot = nonfoot
         status = "lost_bilateral_only_contact"
         break
       supported_peak_height = max(supported_peak_height, sample.height_m)
       meets_goal = (
-        int(env.stand_count[0]) > 0
+        training_goal > 0
         and sample.loaded
         and sample.capture_margin_m is not None
         and sample.capture_margin_m >= cfg.capture_margin_m
@@ -212,14 +287,24 @@ def run(cfg: Config) -> None:
     result = {
       "source_step": step,
       "source_seconds": step / 50,
+      "start_mode": cfg.start_mode,
       "source_support": source_support,
       "micro_lift_passed": micro_passed,
       "micro_lift_status": status,
       "micro_lift_steps": micro_steps,
       "longest_micro_lift_steps": longest,
+      "longest_training_goal_steps": longest_training_goal,
+      "in_band_steps": in_band,
+      "supported_in_band_steps": supported_in_band,
+      "supported_in_band_seconds": supported_in_band / 50,
+      "longest_supported_in_band_steps": longest_in_band,
+      "failed_in_band_subgates": dict(failures),
       "peak_micro_lift_pelvis_height_m": peak_height,
       "peak_bilateral_pelvis_height_m": supported_peak_height,
       "first_micro_lift_contact_loss_step": first_contact_loss,
+      "first_micro_lift_contact_loss_side": first_loss_side,
+      "first_micro_lift_loss_had_nonfoot_contact": first_loss_has_nonfoot,
+      "first_micro_lift_loss_nonfoot_links": first_loss_nonfoot,
       "micro_lift_end_support": support_metrics(meter),
       "stand_attempted": False,
       "stand_passed": False,
@@ -242,15 +327,27 @@ def run(cfg: Config) -> None:
           robot_name="q1_v3",
           root_quat_order="wxyz",
           robot_joint_names=np.asarray(robot.joint_names),
-          prefix_steps=step,
-          micro_lift_end_step=step + micro_steps,
+          prefix_steps=prefix_steps,
+          source_step=step,
+          start_mode=cfg.start_mode,
+          micro_lift_end_step=prefix_steps + micro_steps,
           micro_lift_passed=micro_passed,
           stand_passed=result["stand_passed"],
-          controller="cpu_continuous_micro_lift",
+          controller="cpu_continuous_micro_lift"
+          if cfg.start_mode == "replay"
+          else "cpu_reset_micro_lift",
         )
       result["trace"] = str(trace)
     results.append(result)
 
+  all_failures: Counter[str] = Counter()
+  for row in results:
+    all_failures.update(row["failed_in_band_subgates"])
+  contact_loss_by_side = Counter(
+    row["first_micro_lift_contact_loss_side"] or "nonfoot"
+    for row in results
+    if row["first_micro_lift_contact_loss_step"] is not None
+  )
   report = {
     "checkpoint": str(cfg.checkpoint),
     "source_candidate": str(cfg.candidate),
@@ -258,12 +355,33 @@ def run(cfg: Config) -> None:
     "original_start_index": candidate.start_index,
     "original_start_class": starts.labels[int(starts.class_ids[candidate.start_index])],
     "heldout_bank": str(cfg.heldout),
-    "holdout_kind": "temporally_separated_steps_of_same_candidate",
+    "holdout_kind": "training_bank_diagnostic"
+    if training_bank
+    else "temporally_separated_steps_of_same_candidate",
+    "start_mode": cfg.start_mode,
+    "sample_seed": cfg.sample_seed,
+    "fixed_action_std": fixed_action_std,
+    "target_height_band_m": [env.min_height_m, env.max_height_m],
     "evaluated_starts": len(results),
     "micro_lift_dwell_steps": goal_steps,
     "required_capture_margin_m": cfg.capture_margin_m,
     "micro_lift_passed": sum(int(x["micro_lift_passed"]) for x in results),
     "longest_micro_lift_steps": max(x["longest_micro_lift_steps"] for x in results),
+    "longest_training_goal_steps": max(
+      x["longest_training_goal_steps"] for x in results
+    ),
+    "training_goal_episodes": sum(
+      x["longest_training_goal_steps"] >= goal_steps for x in results
+    ),
+    "in_band_steps": sum(x["in_band_steps"] for x in results),
+    "supported_in_band_steps": sum(x["supported_in_band_steps"] for x in results),
+    "supported_in_band_seconds": sum(x["supported_in_band_steps"] for x in results)
+    / 50,
+    "longest_supported_in_band_steps": max(
+      x["longest_supported_in_band_steps"] for x in results
+    ),
+    "failed_in_band_subgates": dict(all_failures),
+    "contact_loss_by_side": dict(contact_loss_by_side),
     "best_supported_peak_pelvis_height_m": max(
       x["peak_bilateral_pelvis_height_m"] for x in results
     ),

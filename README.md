@@ -419,3 +419,12 @@ bash tools/run_q1_micro_lift_8gpu.sh /path/to/a6000/venv/bin/python \
 CPU 复核从原始倒地状态连续重放到每个留出时刻，再接上新控制。通过抬升门槛的
 回放继续尝试站立。`eval.json` 分别记录 `micro_lift_passed` 和 `stand_passed`，
 `traces/` 保留用于三维回放的姿态。
+
+若训练成功率上升、连续复核仍失败，可在 CPU 对比已保存的所有 checkpoint。
+诊断脚本复用三个实验目录，另外在相同留出起点对比原轨迹重放与状态重置、确定性
+动作与带训练噪声的动作。输出按条件统计在目标高度内仍未满足的验收项。
+
+```sh
+bash tools/diagnose_q1_micro_lift.sh /path/to/a6000/venv/bin/python \
+  /path/to/q1-micro-lift-run /path/to/q1-roll-search-run /path/to/q1-deep-support-run
+```
