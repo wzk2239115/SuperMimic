@@ -66,7 +66,9 @@ def verify_banks(cfg: Config, training_digest: str) -> str:
 
 
 @torch.inference_mode()
-def evaluate_rows(cfg: Config, indices: list[int], examples: set[int]) -> list[dict]:
+def evaluate_rows(
+  cfg: Config, indices: list[int], examples: set[int], controller_factory=None
+) -> list[dict]:
   torch.set_num_threads(1)
   robot = Q1Robot(cfg.robot_xml)
   starts = RecoveryStarts.load(cfg.starts, robot, "cpu")
@@ -77,6 +79,9 @@ def evaluate_rows(cfg: Config, indices: list[int], examples: set[int]) -> list[d
   if not isinstance(model, FloorActorCritic):
     raise ValueError("Expected a token-conditioned floor recovery actor")
   meter = SupportMeter(env)
+  new_controller = (
+    controller_factory(cfg, env, model, meter) if controller_factory else None
+  )
   ids = torch.zeros(1, dtype=torch.long)
   knees = [
     7 + robot.joint_names.index(f"{side}_knee_joint") for side in ("left", "right")
@@ -85,6 +90,7 @@ def evaluate_rows(cfg: Config, indices: list[int], examples: set[int]) -> list[d
   for index in indices:
     label = starts.labels[int(starts.class_ids[index])]
     obs, _ = env.reset(ids, torch.tensor([index]))
+    controller = new_controller() if new_controller else None
     initial = meter.read()
     if (
       initial.height_m > 0.25
@@ -100,11 +106,14 @@ def evaluate_rows(cfg: Config, indices: list[int], examples: set[int]) -> list[d
     first_support = first_lift = first_stand = None
     numeric_failure = False
     for step in range(1, episode_steps + 1):
-      action = model.deterministic(obs)
+      if controller is None:
+        action = model.deterministic(obs)
+        token = int(model.token_ids(obs).item())
+      else:
+        action, token = controller.action(obs)
       if not torch.isfinite(action).all():
         numeric_failure = True
         break
-      token = int(model.token_ids(obs).item())
       previous_time = meter.live.time
       try:
         obs, _, _, _, _ = env.step(action)
@@ -126,6 +135,7 @@ def evaluate_rows(cfg: Config, indices: list[int], examples: set[int]) -> list[d
         qpos.append(meter.live.qpos.copy())
         contacts.append(flags.copy())
       supported = lifted = standing = False
+      support = None
       if flags[:2].all() and not flags[2]:
         support = meter.read()
         supported = support.loaded and not support.other_contacts
@@ -147,7 +157,11 @@ def evaluate_rows(cfg: Config, indices: list[int], examples: set[int]) -> list[d
         first_lift = step - 4
       if standing and first_stand is None:
         first_stand = step
-      if stand_run == STAND_STEPS:
+      if controller is not None:
+        controller.observe(step, flags, support)
+      if stand_run == STAND_STEPS or (
+        controller is not None and controller.stop_reason
+      ):
         break
     passed = stand_run == STAND_STEPS
     if numeric_failure:
@@ -179,6 +193,10 @@ def evaluate_rows(cfg: Config, indices: list[int], examples: set[int]) -> list[d
         a != b for a, b in zip(tokens[:-1], tokens[1:], strict=True)
       ),
     }
+    if controller is not None:
+      row.update(controller.report())
+      if not passed and not numeric_failure:
+        row["failure"] = controller.stop_reason or controller.horizon_reason()
     if cfg.trace_dir is not None and (passed or index in examples):
       path = cfg.trace_dir / f"fall_{index:04d}.npz"
       with path.open("xb") as stream:
@@ -215,7 +233,9 @@ def aggregate(rows: list[dict]) -> dict:
   }
 
 
-def run(cfg: Config) -> dict:
+def run(
+  cfg: Config, row_evaluator=evaluate_rows, *, experiment: dict | None = None
+) -> dict:
   if cfg.workers < 1:
     raise ValueError("CPU worker count must be positive")
   if cfg.output.exists():
@@ -234,13 +254,13 @@ def run(cfg: Config) -> dict:
   indices = list(range(len(starts.states)))
   examples = {int(starts.pool((label,))[0]) for label in starts.labels}
   if workers == 1:
-    rows = evaluate_rows(cfg, indices, examples)
+    rows = row_evaluator(cfg, indices, examples)
   else:
     with ProcessPoolExecutor(
       max_workers=workers, mp_context=multiprocessing.get_context("spawn")
     ) as pool:
       futures = [
-        pool.submit(evaluate_rows, cfg, indices[i::workers], examples)
+        pool.submit(row_evaluator, cfg, indices[i::workers], examples)
         for i in range(workers)
       ]
       rows = sorted(
@@ -255,6 +275,8 @@ def run(cfg: Config) -> dict:
     "training_sha256": payload["starts_sha256"],
     "checked_pose_overlap": cfg.train_starts is not None,
     "device": "cpu",
+    "episode_steps": int(payload["episode_steps"]),
+    **(experiment or {}),
     "evaluated_starts": len(rows),
     "stand_passed": summary["stand_passed"],
     "success_rate": summary["success_rate"],

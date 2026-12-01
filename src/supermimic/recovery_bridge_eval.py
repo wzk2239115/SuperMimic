@@ -182,14 +182,20 @@ class Support:
     return (
       self.loaded
       and not self.other_contacts
-      and self.capture_margin_m is not None
-      and self.capture_margin_m >= margin_m
-      and 0.15 <= self.height_m <= 0.37
-      and self.torso_up_cos >= 0.60
-      and self.root_speed_m_s <= 0.18
-      and self.root_spin_rad_s <= 0.40
-      and self.joint_speed_rad_s <= 0.80
+      and not any(self.basin_failures(margin_m).values())
     )
+
+  def basin_failures(self, margin_m: float) -> dict[str, bool]:
+    """Posture and motion checks after both feet have taken the load."""
+    return {
+      "capture_margin": self.capture_margin_m is None
+      or not self.capture_margin_m >= margin_m,
+      "height_band": not 0.15 <= self.height_m <= 0.37,
+      "torso_upright": not self.torso_up_cos >= 0.60,
+      "root_linear_speed": not self.root_speed_m_s <= 0.18,
+      "root_angular_speed": not self.root_spin_rad_s <= 0.40,
+      "joint_speed": not self.joint_speed_rad_s <= 0.80,
+    }
 
 
 class SupportMeter:
@@ -360,6 +366,23 @@ def replay(
   return result, *best_trace
 
 
+def deep_bridge_anchor(
+  env: RecoveryEnv, teacher: DeepSupportTeacher
+) -> tuple[Tensor, int]:
+  """Select the training reference nearest to the actual state at handoff."""
+  state = env.simulator.state()[0]
+  references = teacher.starts.states
+  joint_error = (references[:, 7:29] - state[7:29]).square().mean(dim=-1)
+  height_error = (references[:, 2] - state[2]).square()
+  anchor = (joint_error + 25 * height_error).argmin().view(1)
+  phase_steps = 120
+  handoff = (
+    INITIAL_HOLD_STEPS
+    + (len(teacher.route) - 1 - int(teacher.band_ids[anchor])) * phase_steps
+  )
+  return anchor, handoff
+
+
 def replay_bridge(
   env: RecoveryEnv,
   meter: SupportMeter,
@@ -373,17 +396,8 @@ def replay_bridge(
   # Select a nearby fixed training reference from the actual physical state.
   # The sensor observation and actual actuator demand carry through unchanged.
   initial_frames = len(qpos)
-  state = env.simulator.state()[0]
-  references = teacher.starts.states
-  joint_error = (references[:, 7:29] - state[7:29]).square().mean(dim=-1)
-  height_error = (references[:, 2] - state[2]).square()
-  anchor = (joint_error + 25 * height_error).argmin().view(1)
-  phase_steps = 120
+  anchor, handoff = deep_bridge_anchor(env, teacher)
   final_steps = 265
-  handoff = (
-    INITIAL_HOLD_STEPS
-    + (len(teacher.route) - 1 - int(teacher.band_ids[anchor])) * phase_steps
-  )
   knees = [
     7 + env.robot.joint_names.index(f"{side}_knee_joint") for side in ("left", "right")
   ]

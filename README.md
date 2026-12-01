@@ -452,3 +452,19 @@ PPO 从示范中间状态和独立生成的倒地状态采样，逐渐把倒地�
 另计时间。查看 `test.json` 的 `stand_passed`、`per_pose_class` 和各条 `failure`。
 通过要求双脚承重、膝部伸展、骨盆超过 0.40 米、躯干直立且速度达标，连续保持 2 秒。
 `test-traces/` 保存成功回放和每类的一个样例。独立测试使用 Q1 的平地 MuJoCo 模型。
+
+#### 定位支撑到起身的失败阶段
+
+在原训练服务器运行，参数指向包含 `learner/` 和 `test.json` 的完整八卡实验目录。
+
+```sh
+/path/to/.venv-a6000/bin/python -u tools/diagnose_q1_floor_handoff.py \
+  --run-dir /path/to/q1-floor-8gpu-run
+```
+
+脚本读取已选 checkpoint 和原实验的教师权重，在 CPU 上生成 12 个新的开发用卧姿。
+每个姿态各跑两次，一次全程使用训练策略，另一次在稳定支撑连续满足 10 拍时接上已有
+抬升和站立控制器。两组使用同一时间预算，并从同一起点连续仿真到站稳或失败。
+脚本打印的 `handoff-check-*/summary.json` 给出交接、抬升、站稳的次数和每类卧姿结果。
+详情见 `baseline.json` 与 `hybrid.json`，对应的回放在 `baseline-traces/` 与
+`hybrid-traces/`。后续调整后的最终成功率应再用新种子验收。
