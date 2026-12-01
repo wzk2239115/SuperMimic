@@ -11,7 +11,7 @@ import numpy as np
 import torch
 import tyro
 
-from supermimic.recovery_bridge_eval import SupportMeter
+from supermimic.recovery_bridge_eval import Support, SupportMeter
 from supermimic.recovery_deep_distill import digest
 from supermimic.recovery_deep_teacher import STAND_STEPS
 from supermimic.recovery_floor import FLOOR_CLASSES, FloorRecoveryEnv
@@ -87,6 +87,20 @@ def evaluation_horizon(cfg: Config, payload: dict) -> int:
   return horizon
 
 
+def strict_floor_standing(
+  env: FloorRecoveryEnv, meter: SupportMeter, support: Support
+) -> bool:
+  """Confirm last-substep standing against contacts and pose at the integrated CPU state."""
+  return (
+    int(env.stand_count[0]) > 0
+    and support.loaded
+    and not support.other_contacts
+    and support.torso_up_cos >= 0.94
+    and float(meter.live.qpos[2]) > 0.40
+    and bool((meter.live.qpos[env.knees] < 0.60).all())
+  )
+
+
 @torch.inference_mode()
 def evaluate_rows(
   cfg: Config, indices: list[int], examples: set[int], controller_factory=None
@@ -105,9 +119,6 @@ def evaluate_rows(
     controller_factory(cfg, env, model, meter) if controller_factory else None
   )
   ids = torch.zeros(1, dtype=torch.long)
-  knees = [
-    7 + robot.joint_names.index(f"{side}_knee_joint") for side in ("left", "right")
-  ]
   rows = []
   for index in indices:
     label = starts.labels[int(starts.class_ids[index])]
@@ -162,13 +173,7 @@ def evaluate_rows(
         support = meter.read()
         supported = support.loaded and not support.other_contacts
         lifted = supported and height >= 0.28 and support.torso_up_cos >= 0.80
-        standing = (
-          supported
-          and height > 0.40
-          and int(env.stand_count[0]) > 0
-          and support.torso_up_cos >= 0.94
-          and bool((meter.live.qpos[knees] < 0.60).all())
-        )
+        standing = strict_floor_standing(env, meter, support)
       supported_run = supported_run + 1 if supported else 0
       lift_run = lift_run + 1 if lifted else 0
       stand_run = stand_run + 1 if standing else 0
