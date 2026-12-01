@@ -401,3 +401,21 @@ bash tools/run_q1_roll_search_8gpu.sh /path/to/a6000/venv/bin/python \
 `basin_passed` 和 `stand_passed`，以及按倒地类别统计的结果。`traces/` 中的
 50 Hz 姿态和接触序列可用于回放。每个入围轨迹针对其搜索起点，后续策略再用留出
 起点测泛化。
+
+### 从倒地轨迹的稳定低蹲接续训练
+
+```sh
+bash tools/run_q1_micro_lift_8gpu.sh /path/to/a6000/venv/bin/python \
+  /path/to/q1-roll-search-run /path/to/q1-deep-support-run
+```
+
+脚本从倒地搜索的 `rank2_start1.npz` 第 0 行重放原始动作，提取连续稳定窗口的
+实测仿真姿态、速度和上一拍关节目标。训练使用窗口较早的帧，复核使用留出间隔后的帧。
+这两个数据集来自同一条轨迹，用来验证这一次起身的衔接。
+
+训练沿用上一轮低蹲策略的 actor，重新初始化 critic 和优化器。中间目标是将
+骨盆抬到 28–32 厘米，在双脚承重和低速条件下连续保持 15 个控制步。失去双脚接触
+或有其他部位触地会结束当前训练回合。
+CPU 复核从原始倒地状态连续重放到每个留出时刻，再接上新控制。通过抬升门槛的
+回放继续尝试站立。`eval.json` 分别记录 `micro_lift_passed` 和 `stand_passed`，
+`traces/` 保留用于三维回放的姿态。

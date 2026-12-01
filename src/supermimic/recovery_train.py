@@ -18,6 +18,7 @@ from supermimic.distributed import Distributed
 from supermimic.recovery_balance import BalanceHandoff, balance_demonstrations
 from supermimic.recovery_crouch import CrouchRecoveryEnv
 from supermimic.recovery_env import RecoveryEnv
+from supermimic.recovery_micro_lift import MicroLiftRecoveryEnv
 from supermimic.recovery_ppo import ActorCritic, RolloutBatch, compute_gae, update_ppo
 from supermimic.recovery_starts import RecoveryStarts
 from supermimic.robot import Q1Robot
@@ -32,9 +33,12 @@ class TrainCfg:
   starts: Path
   output_dir: Path
   device: str = "cpu"
-  goal: Literal["stand", "crouch"] = "stand"
+  goal: Literal["stand", "crouch", "micro_lift"] = "stand"
   crouch_balance_weight: float = 0.0
   """Weight of capture-point guidance in the crouch training reward."""
+  micro_lift_min_height_m: float = 0.28
+  micro_lift_max_height_m: float = 0.32
+  micro_lift_balance_weight: float = 0.35
   start_class: str | None = None
   """Restrict training resets to one pose class."""
   num_envs: int = 1024
@@ -60,6 +64,8 @@ class TrainCfg:
   randomize: bool = False
   balance_imitation: bool = False
   """Initialize the actor from an upright-only simulation balance teacher."""
+  init_actor: Path | None = None
+  """Load a prior recovery actor while initializing a new critic and optimizer."""
   resume: Path | None = None
   """Resume learner weights and optimizer into a fresh run directory."""
 
@@ -104,6 +110,8 @@ def pose_counts(success: Tensor, completed: Tensor, labels: tuple[str, ...]) -> 
 def build_pools(cfg: TrainCfg, starts: RecoveryStarts) -> dict[str, Tensor]:
   if cfg.start_class is not None:
     return {cfg.start_class: starts.pool((cfg.start_class,))}
+  if cfg.goal == "micro_lift":
+    return {"micro_crouch": starts.pool(("micro_crouch",))}
   if cfg.goal == "crouch":
     return {"all": starts.pool(FALLEN)}
   pools = {"all": starts.pool(FALLEN)}
@@ -121,6 +129,8 @@ def build_pools(cfg: TrainCfg, starts: RecoveryStarts) -> dict[str, Tensor]:
 def stage_for(update: int, cfg: TrainCfg) -> str:
   if cfg.start_class is not None:
     return cfg.start_class
+  if cfg.goal == "micro_lift":
+    return "micro_crouch"
   if cfg.goal == "crouch":
     return "all"
   if update <= cfg.upright_updates:
@@ -144,10 +154,18 @@ def rollout(
   completed = torch.zeros(len(starts.labels), dtype=torch.long, device=env.device)
   won = torch.zeros_like(completed)
   obs, critic = env.observations()
+  micro_lift = isinstance(env, MicroLiftRecoveryEnv)
   for _ in range(steps):
     action, log_prob, value = model.act(obs, critic)
     next_obs, next_critic, reward, success, timeout = env.step(action)
-    done = success | timeout
+    terminated = success
+    if micro_lift:
+      lost_support = (
+        ~env.support_contacts[:, :2].all(dim=-1) | env.support_contacts[:, 2]
+      )
+      terminated = success | lost_support
+      reward = reward - 0.25 * lost_support
+    done = terminated | timeout
     observations.append(obs)
     critics.append(critic)
     actions.append(action)
@@ -156,7 +174,7 @@ def rollout(
     rewards.append(reward)
     next_values.append(model.value(next_critic))
     dones.append(done)
-    terminals.append(success)
+    terminals.append(terminated)
 
     ended = done.nonzero(as_tuple=True)[0]
     if ended.numel():
@@ -227,8 +245,10 @@ def train(cfg: TrainCfg) -> None:
     cfg.crouch_balance_weight and cfg.goal != "crouch"
   ):
     raise ValueError("Nonzero crouch balance weight in [0,1] requires --goal crouch")
-  if cfg.goal == "crouch" and cfg.balance_imitation:
+  if cfg.goal != "stand" and cfg.balance_imitation:
     raise ValueError("Use upright imitation only when training the standing goal")
+  if cfg.resume and cfg.init_actor:
+    raise ValueError("An actor initialization starts a new run and cannot also resume")
   if not math.isfinite(cfg.learning_rate) or cfg.learning_rate <= 0:
     raise ValueError("Learning rate must be finite and positive")
   if cfg.fixed_action_std is not None and (
@@ -270,6 +290,14 @@ def train_group(
       env = CrouchRecoveryEnv(
         *env_args, randomize=cfg.randomize, balance_weight=cfg.crouch_balance_weight
       )
+    elif cfg.goal == "micro_lift":
+      env = MicroLiftRecoveryEnv(
+        *env_args,
+        randomize=cfg.randomize,
+        min_height_m=cfg.micro_lift_min_height_m,
+        max_height_m=cfg.micro_lift_max_height_m,
+        balance_weight=cfg.micro_lift_balance_weight,
+      )
     else:
       env = RecoveryEnv(*env_args, randomize=cfg.randomize)
     model = ActorCritic(
@@ -279,6 +307,16 @@ def train_group(
       cfg.hidden,
       fixed_action_std=cfg.fixed_action_std,
     ).to(device)
+    if cfg.init_actor:
+      initial = checkpoint_on(cfg.init_actor, robot, device)
+      if initial["hidden"] != cfg.hidden:
+        raise ValueError("Initialized actor must match the requested model width")
+      actor = {
+        key.removeprefix("actor."): value
+        for key, value in initial["model"].items()
+        if key.startswith("actor.")
+      }
+      model.actor.load_state_dict(actor)
     optimizer = torch.optim.Adam(model.parameters(), lr=cfg.learning_rate)
     with cfg.starts.open("rb") as stream:
       starts_digest = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -295,6 +333,16 @@ def train_group(
         payload["stand_steps"],
       ):
         raise ValueError("Resume requires matching model width and episode criteria")
+      if cfg.goal == "micro_lift" and (
+        cfg.micro_lift_min_height_m,
+        cfg.micro_lift_max_height_m,
+        cfg.micro_lift_balance_weight,
+      ) != (
+        payload["micro_lift_min_height_m"],
+        payload["micro_lift_max_height_m"],
+        payload["micro_lift_balance_weight"],
+      ):
+        raise ValueError("Resume requires the same micro-lift objective")
       model.load_state_dict(payload["model"])
       optimizer.load_state_dict(payload["optimizer"])
       for param_group in optimizer.param_groups:
@@ -377,6 +425,9 @@ def train_group(
               "update": update,
               "goal": cfg.goal,
               "crouch_balance_weight": cfg.crouch_balance_weight,
+              "micro_lift_min_height_m": cfg.micro_lift_min_height_m,
+              "micro_lift_max_height_m": cfg.micro_lift_max_height_m,
+              "micro_lift_balance_weight": cfg.micro_lift_balance_weight,
               "hidden": cfg.hidden,
               "episode_steps": cfg.episode_steps,
               "stand_steps": cfg.stand_steps,
@@ -404,7 +455,7 @@ def _save_successful_rollouts(
   results = []
   steps = successful_steps.tolist()
   data = torch.stack(positions).cpu().numpy()
-  name = "standing" if goal == "stand" else "crouch"
+  name = {"stand": "standing", "crouch": "crouch", "micro_lift": "micro_lift"}[goal]
   step_key = f"first_sustained_{name}_step"
   for world, success_step in enumerate(steps):
     if success_step < env.stand_steps:
@@ -454,10 +505,24 @@ def evaluate(cfg: EvalCfg) -> None:
   if cfg.balance_handoff and goal != "stand":
     raise ValueError("The upright balance handoff requires a standing checkpoint")
   local_envs = min(len(starts.states), cfg.num_envs)
-  env_class = CrouchRecoveryEnv if goal == "crouch" else RecoveryEnv
-  env = env_class(
-    robot, starts, local_envs, device, payload["episode_steps"], payload["stand_steps"]
+  env_args = (
+    robot,
+    starts,
+    local_envs,
+    device,
+    payload["episode_steps"],
+    payload["stand_steps"],
   )
+  if goal == "micro_lift":
+    env = MicroLiftRecoveryEnv(
+      *env_args,
+      min_height_m=payload["micro_lift_min_height_m"],
+      max_height_m=payload["micro_lift_max_height_m"],
+      balance_weight=payload["micro_lift_balance_weight"],
+    )
+  else:
+    env_class = CrouchRecoveryEnv if goal == "crouch" else RecoveryEnv
+    env = env_class(*env_args)
   model = ActorCritic(env.actor_obs_dim, env.critic_obs_dim, 22, payload["hidden"]).to(
     device
   )
@@ -501,6 +566,10 @@ def evaluate(cfg: EvalCfg) -> None:
         finished, height, torch.maximum(height, env.simulator.qpos[:, 2])
       )
       finished |= stood_up | timeout
+      if goal == "micro_lift":
+        finished |= (
+          ~env.support_contacts[:, :2].all(dim=-1) | env.support_contacts[:, 2]
+        )
       if bool(finished.all()):
         break
     passed[start : start + valid] = success[:valid]
