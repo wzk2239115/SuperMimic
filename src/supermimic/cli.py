@@ -14,6 +14,11 @@ COMMANDS = {
     "main",
     "Distill upright and crouched Q1 recovery",
   ),
+  "recovery-deep-distill": (
+    "recovery_deep_distill",
+    "main",
+    "Distill Q1 standing from balanced deep support",
+  ),
   "recovery-eval": (
     "recovery_train",
     "eval_main",

@@ -363,3 +363,20 @@ bash tools/run_q1_deep_support_8gpu.sh /path/to/your/a6000/venv/bin/python
 通过交接仍需连续满足双脚接地、骨盆高度、关节角度和速度门槛。
 `eval.json` 的 `per_depth_band_m` 报告不同随机种子的起点在每一档的通过次数。
 从地面进入双脚支撑以及交接后的站稳需要分别验证。
+
+### 用示范校准深蹲起身控制
+
+命令在 CPU 上运行，沿用深蹲实验生成的 `train.npz` 和 `heldout.npz`。
+
+```sh
+python -m supermimic recovery-deep-distill \
+  --robot-xml assets/q1_v3/xml/q1_v3_mc.xml \
+  --starts /path/to/train.npz --heldout /path/to/heldout.npz \
+  --output-dir /path/to/new/deep-distill-run
+```
+
+示范从已平衡的深蹲开始，逐段升高骨盆，并在同一个仿真中连续站立。
+训练从示范拟合脚踝的倾角和角速度反馈，执行时分段计划提供关节参考。
+评估沿用训练库的关节参考和分段计划，只从留出库读取仿真起点。
+`eval.json` 分别记录示范控制器与拟合控制器在留出起点的结果。
+通过条件包括全程双脚接地、无其他部位触地，以及伸膝直立至少两秒。
