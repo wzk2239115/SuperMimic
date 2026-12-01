@@ -134,7 +134,7 @@ class JointSearch:
   @torch.no_grad()
   def roll(
     self, start: int, knots: Tensor, timing: Tensor, steps: int
-  ) -> tuple[Tensor, Tensor, Tensor]:
+  ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     env, robot, simulator = self.env, self.env.robot, self.env.simulator
     ids = torch.arange(env.num_envs, device=env.device)
     env.reset(ids, torch.full_like(ids, start))
@@ -216,7 +216,12 @@ class JointSearch:
       if tick >= steps - 25:
         tail_score += score / 25
     ranking = 0.5 * best + tail_score + 0.08 * longest.clamp_max(50) + 0.12 * stable_run
-    return ranking.nan_to_num(nan=-1e6, neginf=-1e6, posinf=-1e6), actions, stable_run
+    return (
+      ranking.nan_to_num(nan=-1e6, neginf=-1e6, posinf=-1e6),
+      actions,
+      stable_run,
+      longest,
+    )
 
 
 def assigned_indices(starts: RecoveryStarts, rank: int, world_size: int) -> list[int]:
@@ -282,7 +287,14 @@ def search(cfg: Config) -> None:
   with np.load(cfg.starts, allow_pickle=False) as bank:
     lengths = bank.get("prefix_lengths", np.zeros(len(starts.states), dtype=int))
     prefixes = bank.get("prefix_actions", np.empty((0, 22), dtype=np.float32))
-  env = RecoveryEnv(robot, starts, cfg.population, device, episode_steps=cfg.steps)
+  env = RecoveryEnv(
+    robot,
+    starts,
+    cfg.population,
+    device,
+    episode_steps=cfg.steps,
+    stand_steps=min(100, cfg.steps),
+  )
   optimizer = JointSearch(env, teacher, cfg.motion_root)
   cfg.output_dir.mkdir(parents=True, exist_ok=True)
   for index in indices:
@@ -309,7 +321,7 @@ def search(cfg: Config) -> None:
       samples[0] = mean
       timing[0] = timing_center
       samples.clamp_(optimizer.lower, optimizer.upper)
-      scores, actions, held = optimizer.roll(index, samples, timing, cfg.steps)
+      scores, actions, held, longest = optimizer.roll(index, samples, timing, cfg.steps)
       elite = scores.topk(max(2, cfg.population // 8)).indices
       mean = samples[elite].mean(dim=0)
       spread = samples[elite].std(dim=0).maximum(optimizer.noise * 0.14)
@@ -328,6 +340,7 @@ def search(cfg: Config) -> None:
             "generation": generation + 1,
             "best_score": float(best_score[0]),
             "best_final_contact_proxy_steps": int(held.max()),
+            "best_window_contact_proxy_steps": int(longest.max()),
             "elapsed_seconds": elapsed,
           }
         ),

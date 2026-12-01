@@ -36,6 +36,8 @@ class Config:
   basin_steps: int = 10
   capture_margin_m: float = 0.005
   trace_dir: Path | None = None
+  try_early_handoff: bool = False
+  early_handoff_trials: int = 5
 
 
 @dataclass(frozen=True)
@@ -265,9 +267,11 @@ def replay(
   qpos = [meter.live.qpos.copy()]
   contacts = [env._active_contacts()[0].numpy().copy()]
   trailing = longest = 0
+  eligible_steps: list[int] = []
+  eligible_dynamics: dict[int, tuple[np.ndarray, Tensor]] = {}
   best_loaded_capture = None
   terminal = meter.read()
-  for action in candidate.actions:
+  for step, action in enumerate(candidate.actions, start=1):
     obs, _, _, _, _ = env.step(action[None])
     terminal = meter.read()
     margin = terminal.capture_margin_m
@@ -277,28 +281,96 @@ def replay(
       )
     trailing = trailing + 1 if terminal.in_basin(cfg.capture_margin_m) else 0
     longest = max(longest, trailing)
+    if trailing >= cfg.basin_steps:
+      eligible_steps.append(step)
+      if cfg.try_early_handoff:
+        eligible_dynamics[step] = (
+          meter.live.qvel.copy(),
+          env.simulator.last_action.clone(),
+        )
     qpos.append(meter.live.qpos.copy())
     contacts.append(env.support_contacts[0].numpy().copy())
-  basin_passed = trailing >= cfg.basin_steps
+  prefix_steps = len(candidate.actions)
+  if cfg.try_early_handoff:
+    count = min(cfg.early_handoff_trials, len(eligible_steps))
+    proposed_steps = [
+      eligible_steps[i * (len(eligible_steps) - 1) // max(1, count - 1)]
+      for i in range(count)
+    ]
+  else:
+    proposed_steps = [prefix_steps] if trailing >= cfg.basin_steps else []
+  trials = []
   result = {
     "candidate": str(candidate.source),
     "candidate_row": candidate.row,
     "start_index": candidate.start_index,
     "search_start_index": candidate.search_start_index,
     "score": candidate.score,
-    "prefix_steps": len(candidate.actions),
+    "prefix_steps": prefix_steps,
     "terminal": vars(terminal),
     "best_loaded_capture_margin_m": best_loaded_capture,
     "longest_basin_steps": longest,
     "terminal_basin_steps": trailing,
-    "basin_passed": basin_passed,
+    "first_eligible_handoff_step": eligible_steps[0] if eligible_steps else None,
+    "tested_handoff_steps": [],
+    "handoff_trials": trials,
+    "handoff_step": None,
+    "basin_passed": bool(proposed_steps),
     "stand_passed": False,
   }
-  if not basin_passed:
-    return result, qpos, contacts
+  best = None
+  best_trace = qpos, contacts
+  for step in proposed_steps:
+    if cfg.try_early_handoff:
+      obs, _ = env.reset(ids, torch.tensor([candidate.start_index]))
+      for action in candidate.actions[:step]:
+        obs, _, _, _, _ = env.step(action[None])
+      qvel, last_action = eligible_dynamics[step]
+      if not (
+        np.array_equal(meter.live.qpos, qpos[step])
+        and np.array_equal(meter.live.qvel, qvel)
+        and torch.equal(env.simulator.last_action, last_action)
+      ):
+        raise RuntimeError("CPU handoff replay did not reproduce the open-loop state")
+    trial_qpos = qpos[: step + 1]
+    trial_contacts = contacts[: step + 1]
+    trial = {
+      "handoff_step": step,
+      "handoff_support": vars(meter.read()),
+      **replay_bridge(env, meter, teacher, policy, obs, trial_qpos, trial_contacts),
+    }
+    result["tested_handoff_steps"].append(step)
+    trials.append(trial)
+    if best is None or (
+      trial["stand_passed"],
+      trial["consecutive_standing_steps"],
+      trial["bridge_steps"],
+    ) > (
+      best["stand_passed"],
+      best["consecutive_standing_steps"],
+      best["bridge_steps"],
+    ):
+      best = trial
+      best_trace = trial_qpos, trial_contacts
+    if trial["stand_passed"]:
+      break
+  if best is not None:
+    result.update(best)
+  return result, *best_trace
 
+
+def replay_bridge(
+  env: RecoveryEnv,
+  meter: SupportMeter,
+  teacher: DeepSupportTeacher,
+  policy,
+  obs: Tensor,
+  qpos: list[np.ndarray],
+  contacts: list[np.ndarray],
+) -> dict:
   # Select a nearby fixed training reference from the actual physical state.
   # The sensor observation and actual actuator demand carry through unchanged.
+  initial_frames = len(qpos)
   state = env.simulator.state()[0]
   references = teacher.starts.states
   joint_error = (references[:, 7:29] - state[7:29]).square().mean(dim=-1)
@@ -350,22 +422,26 @@ def replay(
     if high_run >= STAND_STEPS:
       status = "passed"
       break
-  result.update(
-    bridge_status=status,
-    stand_passed=status == "passed",
-    bridge_reference_row=int(anchor[0]),
-    bridge_reference_depth_m=float(teacher.depth[anchor[0]]),
-    bridge_steps=len(qpos) - 1 - len(candidate.actions),
-    shallow_passed=shallow_passed,
-    consecutive_standing_steps=best_high_run,
-    final_support=vars(meter.read()),
-  )
-  return result, qpos, contacts
+  return {
+    "bridge_status": status,
+    "stand_passed": status == "passed",
+    "bridge_reference_row": int(anchor[0]),
+    "bridge_reference_depth_m": float(teacher.depth[anchor[0]]),
+    "bridge_steps": len(qpos) - initial_frames,
+    "shallow_passed": shallow_passed,
+    "consecutive_standing_steps": best_high_run,
+    "final_support": vars(meter.read()),
+  }
 
 
 def run(cfg: Config) -> None:
-  if min(cfg.cpu_threads, cfg.max_candidates, cfg.basin_steps) < 1:
-    raise ValueError("CPU threads, candidate limit and basin dwell must be positive")
+  if (
+    min(cfg.cpu_threads, cfg.max_candidates, cfg.basin_steps, cfg.early_handoff_trials)
+    < 1
+  ):
+    raise ValueError(
+      "CPU threads, candidate limit, basin dwell and trials must be positive"
+    )
   if not np.isfinite(cfg.capture_margin_m) or cfg.capture_margin_m < 0:
     raise ValueError("Capture margin must be finite and nonnegative")
   if cfg.output.exists():
@@ -414,7 +490,8 @@ def run(cfg: Config) -> None:
         robot_name="q1_v3",
         root_quat_order="wxyz",
         robot_joint_names=np.asarray(robot.joint_names),
-        prefix_steps=len(candidate.actions),
+        prefix_steps=result["handoff_step"] or len(candidate.actions),
+        original_prefix_steps=len(candidate.actions),
         controller="cpu_continuous_bridge",
       )
       result["trace"] = str(trace)
@@ -425,6 +502,8 @@ def run(cfg: Config) -> None:
     "stand_passed": sum(int(row["stand_passed"]) for row in evaluated),
     "required_basin_steps": cfg.basin_steps,
     "required_capture_margin_m": cfg.capture_margin_m,
+    "try_early_handoff": cfg.try_early_handoff,
+    "early_handoff_trials": cfg.early_handoff_trials,
     "rows": evaluated,
   }
   per_pose_class = {}

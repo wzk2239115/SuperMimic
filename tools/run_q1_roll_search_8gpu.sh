@@ -57,4 +57,4 @@ fi
 "$PY" -u -m supermimic.recovery_bridge_eval \
   --robot-xml "$XML" --starts "$RUN/search-starts.npz" --candidates "${candidates[@]}" \
   --deep-starts "$DEEP/train.npz" --deep-checkpoint "$RUN/deep/deep_support_policy.pt" \
-  --max-candidates 48 --output "$RUN/eval.json" --trace-dir "$RUN/traces"
+  --try-early-handoff --max-candidates 48 --output "$RUN/eval.json" --trace-dir "$RUN/traces"
