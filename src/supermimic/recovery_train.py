@@ -33,6 +33,8 @@ class TrainCfg:
   output_dir: Path
   device: str = "cpu"
   goal: Literal["stand", "crouch"] = "stand"
+  crouch_balance_weight: float = 0.0
+  """Weight of capture-point guidance in the crouch training reward."""
   start_class: str | None = None
   """Restrict training resets to one pose class."""
   num_envs: int = 1024
@@ -221,6 +223,10 @@ def train(cfg: TrainCfg) -> None:
   )
   if min(positive) < 1 or min(nonnegative) < 0 or cfg.stand_steps > cfg.episode_steps:
     raise ValueError("Invalid recovery updates, environment counts, or episode lengths")
+  if not 0.0 <= cfg.crouch_balance_weight <= 1.0 or (
+    cfg.crouch_balance_weight and cfg.goal != "crouch"
+  ):
+    raise ValueError("Nonzero crouch balance weight in [0,1] requires --goal crouch")
   if cfg.goal == "crouch" and cfg.balance_imitation:
     raise ValueError("Use upright imitation only when training the standing goal")
   if not math.isfinite(cfg.learning_rate) or cfg.learning_rate <= 0:
@@ -259,16 +265,13 @@ def train_group(
     pools = build_pools(cfg, starts)
     if cfg.balance_imitation and not cfg.resume:
       balance_starts = starts.pool(("upright",))
-    env_class = CrouchRecoveryEnv if cfg.goal == "crouch" else RecoveryEnv
-    env = env_class(
-      robot,
-      starts,
-      num_envs,
-      device,
-      cfg.episode_steps,
-      cfg.stand_steps,
-      randomize=cfg.randomize,
-    )
+    env_args = (robot, starts, num_envs, device, cfg.episode_steps, cfg.stand_steps)
+    if cfg.goal == "crouch":
+      env = CrouchRecoveryEnv(
+        *env_args, randomize=cfg.randomize, balance_weight=cfg.crouch_balance_weight
+      )
+    else:
+      env = RecoveryEnv(*env_args, randomize=cfg.randomize)
     model = ActorCritic(
       env.actor_obs_dim,
       env.critic_obs_dim,
@@ -373,6 +376,7 @@ def train_group(
               "starts_sha256": starts_digest,
               "update": update,
               "goal": cfg.goal,
+              "crouch_balance_weight": cfg.crouch_balance_weight,
               "hidden": cfg.hidden,
               "episode_steps": cfg.episode_steps,
               "stand_steps": cfg.stand_steps,
@@ -535,6 +539,17 @@ def evaluate(cfg: EvalCfg) -> None:
     "goal": goal,
     "per_pose_class": classes,
   }
+  if starts.depth_bands_m is not None:
+    depth_results = {}
+    for depth in torch.unique(starts.depth_bands_m):
+      mask = starts.depth_bands_m == depth
+      depth_results[f"{float(depth):.3f}"] = {
+        "episodes": int(mask.sum()),
+        "successful": int(passed[mask].sum()),
+        f"longest_{goal}_seconds": float(longest_hold[mask].max()) * 0.02,
+        "mean_peak_pelvis_height_m": float(peak_height[mask].mean()),
+      }
+    result["per_depth_band_m"] = depth_results
   if cfg.balance_handoff:
     result["balance_handoff"] = True
   if cfg.record_success_dir is not None:

@@ -84,10 +84,20 @@ class RecoveryEnv:
     if self.nominal_height <= 0:
       raise ValueError("Recovery needs a positive nominal pelvis height")
     self.start_states = starts.states.to(device=device, dtype=torch.float32)
+    self.start_targets = (
+      starts.joint_targets.to(device=device, dtype=torch.float32)
+      if starts.joint_targets is not None
+      else None
+    )
     if self.start_states.ndim != 2 or self.start_states.shape[1] != robot.state_dim:
       raise ValueError("Recovery starts must be full Q1 simulator states")
     if not len(self.start_states) or not torch.isfinite(self.start_states).all():
       raise ValueError("Recovery needs finite start states")
+    if self.start_targets is not None and (
+      self.start_targets.shape != (len(self.start_states), self.action_dim)
+      or not torch.isfinite(self.start_targets).all()
+    ):
+      raise ValueError("Recovery needs one finite joint target per start state")
     self.simulator = Q1Simulator(
       self.robot,
       num_envs,
@@ -107,8 +117,11 @@ class RecoveryEnv:
   @torch.no_grad()
   def reset(self, ids: Tensor, start_indices: Tensor) -> tuple[Tensor, Tensor]:
     self.simulator.reset(ids, self.start_states[start_indices], self.randomize)
-    # Start holding the reset pose rather than returning all motors to XML zero.
+    # Retain the command from a captured transition; static starts hold their pose.
     target = self.simulator.qpos[ids, 7:29]
+    if self.start_targets is not None:
+      lower, upper = self.robot.joint_limits.unbind(dim=-1)
+      target = self.start_targets[start_indices].clamp(lower, upper)
     zero = (
       self.robot.default_q
       + self.simulator.context[ids, self.robot.context_layout.motor_offset]

@@ -4,7 +4,8 @@ import torch
 from torch import Tensor
 
 from supermimic.recovery_env import RecoveryEnv
-from supermimic.robot import normalize_quat, quat_mul
+from supermimic.recovery_starts import RecoveryStarts
+from supermimic.robot import Q1Robot, normalize_quat, quat_apply, quat_mul
 
 CROUCH_HEIGHT_M = 0.38
 CROUCH_KNEE_RAD = 1.18
@@ -54,6 +55,53 @@ def supported_crouch(env: RecoveryEnv, state: Tensor) -> Tensor:
 class CrouchRecoveryEnv(RecoveryEnv):
   """Keep RecoveryEnv dynamics and counters with crouch as the terminal goal."""
 
+  def __init__(
+    self,
+    robot: Q1Robot,
+    starts: RecoveryStarts,
+    num_envs: int,
+    device: str,
+    episode_steps: int = 500,
+    stand_steps: int = 100,
+    randomize: bool = False,
+    *,
+    balance_weight: float = 0.0,
+  ):
+    if not 0.0 <= balance_weight <= 1.0:
+      raise ValueError("Crouch balance weight must be in [0,1]")
+    super().__init__(
+      robot, starts, num_envs, device, episode_steps, stand_steps, randomize
+    )
+    self.balance_weight = balance_weight
+    if balance_weight:
+      mass = torch.tensor(robot.model.body_mass, device=device, dtype=torch.float32)
+      self.mass_fraction = mass / mass.sum()
+      self.local_com = torch.tensor(
+        robot.model.body_ipos, device=device, dtype=torch.float32
+      )
+      self.foot_ids = [
+        robot.model.body(f"{s}_ankle_roll_link").id for s in ("left", "right")
+      ]
+      # Midpoint of Q1's four sphere collision markers in each sole frame.
+      self.local_sole_center = torch.tensor([0.0225, 0.0, -0.0391], device=device)
+
+  def _balance_score(self, state: Tensor) -> Tensor:
+    position, rotation, velocity, angular_velocity = self.robot.kinematics(state)
+    inertial_offset = quat_apply(rotation, self.local_com)
+    mass = self.mass_fraction[:, None]
+    com = ((position + inertial_offset) * mass).sum(dim=1)
+    com_velocity = (
+      (velocity + torch.linalg.cross(angular_velocity, inertial_offset)) * mass
+    ).sum(dim=1)
+    feet = position[:, self.foot_ids] + quat_apply(
+      rotation[:, self.foot_ids], self.local_sole_center
+    )
+    midpoint = feet.mean(dim=1)
+    height = (com[:, 2] - midpoint[:, 2]).clamp(min=0.05)
+    capture = com[:, :2] + com_velocity[:, :2] * (height / 9.81).sqrt()[:, None]
+    # Smooth midpoint guidance. Actual contact constraints still decide success.
+    return (1 + ((capture - midpoint[:, :2]) / 0.08).square().sum(dim=-1)).reciprocal()
+
   def _is_standing(self, state: Tensor) -> Tensor:
     return supported_crouch(self, state)
 
@@ -65,4 +113,8 @@ class CrouchRecoveryEnv(RecoveryEnv):
     upright_score = ((1 + upright) * 0.5).clamp(0, 1)
     knee_error = ((knees - CROUCH_KNEE_RAD) / CROUCH_KNEE_RAD).square().mean(dim=-1)
     knee_score = (1 - knee_error).clamp(0, 1)
-    return 0.50 * height_score + 0.30 * upright_score + 0.20 * knee_score
+    posture = 0.50 * height_score + 0.30 * upright_score + 0.20 * knee_score
+    if not self.balance_weight:
+      return posture
+    balance = self._balance_score(state)
+    return (1 - self.balance_weight) * posture + self.balance_weight * balance

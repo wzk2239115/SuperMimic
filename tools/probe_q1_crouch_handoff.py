@@ -2,6 +2,7 @@
 
 import argparse
 import json
+from dataclasses import asdict
 from pathlib import Path
 
 import torch
@@ -12,6 +13,7 @@ from supermimic.recovery_crouch import supported_crouch
 from supermimic.recovery_env import TARGET_STEP_RAD, RecoveryEnv
 from supermimic.recovery_ppo import ActorCritic
 from supermimic.recovery_starts import RecoveryStarts
+from supermimic.recovery_support import crouch_support_diagnostics
 from supermimic.recovery_train import checkpoint_on
 from supermimic.robot import Q1Robot
 
@@ -76,6 +78,7 @@ def probe(args: argparse.Namespace) -> None:
   success_at = torch.zeros_like(ids)
   idle = torch.zeros(len(indices), env.action_dim)
   peak_prefix_height = env.simulator.qpos[:, 2].clone()
+  support_at_handoff: list[dict | None] = [None] * len(indices)
   for step in range(1, args.prefix_steps + actor_steps + 1):
     handed_off = handoff_at > 0
     if step > args.prefix_steps:
@@ -110,6 +113,9 @@ def probe(args: argparse.Namespace) -> None:
       handoff_at = torch.where(newly_ready, step, handoff_at)
       # Demand a fresh full stand monitor during the learned controller phase.
       env.stand_count[newly_ready] = 0
+      if args.support_at_handoff:
+        for world in newly_ready.nonzero(as_tuple=True)[0].tolist():
+          support_at_handoff[world] = asdict(crouch_support_diagnostics(env, world))
     finished = (success_at > 0) | (
       (handoff_at > 0) & (step >= handoff_at + actor_steps)
     )
@@ -130,6 +136,8 @@ def probe(args: argparse.Namespace) -> None:
     "longest_supported_crouch_steps": longest_crouch.tolist(),
     "peak_prefix_pelvis_height_m": peak_prefix_height.tolist(),
   }
+  if args.support_at_handoff:
+    report["support_at_handoff"] = support_at_handoff
   if args.output:
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with args.output.open("x") as stream:
@@ -149,6 +157,11 @@ def main() -> None:
     "--prefix-checkpoint", type=Path, help="A learned floor-to-crouch policy"
   )
   parser.add_argument("--output", type=Path)
+  parser.add_argument(
+    "--support-at-handoff",
+    action="store_true",
+    help="Include measured foot loads and planar balance at handoff",
+  )
   parser.add_argument("--start-class", default="face_up")
   parser.add_argument(
     "--start-index", type=int, help="Test only this index from the selected class"

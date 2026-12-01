@@ -15,6 +15,8 @@ class RecoveryStarts:
   states: Tensor
   labels: tuple[str, ...]
   class_ids: Tensor
+  joint_targets: Tensor | None = None
+  depth_bands_m: Tensor | None = None
 
   @classmethod
   def load(cls, path: Path, robot: Q1Robot, device: str) -> "RecoveryStarts":
@@ -30,6 +32,16 @@ class RecoveryStarts:
       qpos = np.asarray(archive["qpos"], dtype=np.float32)
       qvel = np.asarray(archive["qvel"], dtype=np.float32)
       label_array = archive["pose_class"]
+      targets = (
+        np.asarray(archive["joint_target_rad"], dtype=np.float32)
+        if "joint_target_rad" in archive
+        else None
+      )
+      bands = (
+        np.asarray(archive["depth_band_m"], dtype=np.float32)
+        if "depth_band_m" in archive
+        else None
+      )
 
     count = len(qpos)
     if not count or qpos.shape != (count, 29) or qvel.shape != (count, 28):
@@ -38,6 +50,14 @@ class RecoveryStarts:
       raise ValueError(f"{path}: expected one text pose class per state")
     if not np.isfinite(qpos).all() or not np.isfinite(qvel).all():
       raise ValueError(f"{path}: nonfinite recovery state")
+    if targets is not None and (
+      targets.shape != (count, 22) or not np.isfinite(targets).all()
+    ):
+      raise ValueError(f"{path}: expected finite joint_target_rad with shape [N,22]")
+    if bands is not None and (
+      bands.shape != (count,) or not np.isfinite(bands).all() or np.any(bands <= 0)
+    ):
+      raise ValueError(f"{path}: expected positive finite depth_band_m labels [N]")
     if not np.allclose(np.linalg.norm(qpos[:, 3:7], axis=1), 1.0, atol=1e-4):
       raise ValueError(f"{path}: nonunit root quaternion")
 
@@ -55,6 +75,8 @@ class RecoveryStarts:
       states.to(device),
       tuple(label_names.tolist()),
       torch.from_numpy(indices).to(device=device, dtype=torch.long),
+      torch.from_numpy(targets).to(device) if targets is not None else None,
+      torch.from_numpy(bands).to(device) if bands is not None else None,
     )
 
   def pool(self, labels: tuple[str, ...]) -> Tensor:
