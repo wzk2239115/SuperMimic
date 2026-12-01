@@ -335,3 +335,19 @@ python -m supermimic recovery-eval --robot-xml "$XML" \
 ```
 
 蒸馏训练的 `mixed_rollout_*` 是含教师干预的采集计数，用独立评估报告策略成功率。
+
+### 仰卧到稳定低蹲与动作分段
+
+可以为 PPO 单独指定 `--goal crouch --start-class face_up --stand-steps 5`，
+把连续 5 个 50 Hz 控制步处于稳定低蹲作为目标。门槛同时检查躯干朝向、骨盆高度、
+双膝弯曲、速度及双脚接地。短暂抬高骨盆或手仍在地上都不算通过。
+
+`tools/probe_q1_crouch_handoff.py` 接收具名 50 Hz 参考轨迹 `--motion` 或低蹲
+checkpoint `--prefix-checkpoint`，到达门槛后在同一个仿真世界切换到
+`--checkpoint` 指定的起身策略。交接保留真实物理姿态、速度和前一关节目标。
+脚本分别报告低蹲交接次数与后续连续站稳两秒的次数。
+
+`recovery-eval --record-success-dir <new-dir>` 保存通过验收的完整仿真轨迹及
+首个持续达标的控制步。报告的 `dynamic_token_slots_at_25hz` 是按每两步一槽
+计算的动态段预算。若用现有 FSQ 编码器得到同样的帧数口径，裁剪时从第一次控制后的
+帧开始，保留到首个持续达标帧。保存的完整轨迹还包括稳定验收段。

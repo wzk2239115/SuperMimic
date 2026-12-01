@@ -6,7 +6,9 @@ import math
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Literal
 
+import numpy as np
 import torch
 import tyro
 from torch import Tensor
@@ -14,6 +16,7 @@ from torch import Tensor
 from supermimic.checkpoint import StopRequest, atomic_save
 from supermimic.distributed import Distributed
 from supermimic.recovery_balance import BalanceHandoff, balance_demonstrations
+from supermimic.recovery_crouch import CrouchRecoveryEnv
 from supermimic.recovery_env import RecoveryEnv
 from supermimic.recovery_ppo import ActorCritic, RolloutBatch, compute_gae, update_ppo
 from supermimic.recovery_starts import RecoveryStarts
@@ -29,6 +32,9 @@ class TrainCfg:
   starts: Path
   output_dir: Path
   device: str = "cpu"
+  goal: Literal["stand", "crouch"] = "stand"
+  start_class: str | None = None
+  """Restrict training resets to one pose class."""
   num_envs: int = 1024
   """Total simulated environments across ranks."""
   updates: int = 600
@@ -36,6 +42,7 @@ class TrainCfg:
   rollout_steps: int = 32
   episode_steps: int = 500
   stand_steps: int = 100
+  """Number of consecutive 50 Hz steps satisfying the selected goal."""
   upright_updates: int = 60
   crouch_updates: int = 60
   hidden: int = 128
@@ -66,6 +73,8 @@ class EvalCfg:
   cpu_threads: int = 4
   balance_handoff: bool = False
   """Let the balance controller take over only after the policy reaches upright."""
+  record_success_dir: Path | None = None
+  """Write successful 50 Hz simulator trajectories in a new directory."""
 
 
 def checkpoint_on(path: Path, robot: Q1Robot, device: str) -> dict:
@@ -91,6 +100,10 @@ def pose_counts(success: Tensor, completed: Tensor, labels: tuple[str, ...]) -> 
 
 
 def build_pools(cfg: TrainCfg, starts: RecoveryStarts) -> dict[str, Tensor]:
+  if cfg.start_class is not None:
+    return {cfg.start_class: starts.pool((cfg.start_class,))}
+  if cfg.goal == "crouch":
+    return {"all": starts.pool(FALLEN)}
   pools = {"all": starts.pool(FALLEN)}
   if "upright" in starts.labels:
     pools["all"] = torch.cat((pools["all"], starts.pool(("upright",))))
@@ -104,6 +117,10 @@ def build_pools(cfg: TrainCfg, starts: RecoveryStarts) -> dict[str, Tensor]:
 
 
 def stage_for(update: int, cfg: TrainCfg) -> str:
+  if cfg.start_class is not None:
+    return cfg.start_class
+  if cfg.goal == "crouch":
+    return "all"
   if update <= cfg.upright_updates:
     return "upright"
   if update <= cfg.upright_updates + cfg.crouch_updates:
@@ -204,6 +221,8 @@ def train(cfg: TrainCfg) -> None:
   )
   if min(positive) < 1 or min(nonnegative) < 0 or cfg.stand_steps > cfg.episode_steps:
     raise ValueError("Invalid recovery updates, environment counts, or episode lengths")
+  if cfg.goal == "crouch" and cfg.balance_imitation:
+    raise ValueError("Use upright imitation only when training the standing goal")
   if not math.isfinite(cfg.learning_rate) or cfg.learning_rate <= 0:
     raise ValueError("Learning rate must be finite and positive")
   if cfg.fixed_action_std is not None and (
@@ -240,7 +259,8 @@ def train_group(
     pools = build_pools(cfg, starts)
     if cfg.balance_imitation and not cfg.resume:
       balance_starts = starts.pool(("upright",))
-    env = RecoveryEnv(
+    env_class = CrouchRecoveryEnv if cfg.goal == "crouch" else RecoveryEnv
+    env = env_class(
       robot,
       starts,
       num_envs,
@@ -262,6 +282,8 @@ def train_group(
     first_update = 1
     if cfg.resume:
       payload = checkpoint_on(cfg.resume, robot, device)
+      if cfg.goal != payload.get("goal", "stand"):
+        raise ValueError("Resume requires the original recovery goal")
       if starts_digest != payload["starts_sha256"]:
         raise ValueError("Resume requires the original training start bank")
       if (cfg.hidden, cfg.episode_steps, cfg.stand_steps) != (
@@ -331,6 +353,7 @@ def train_group(
         metrics = {
           "update": update,
           "stage": stage,
+          "goal": cfg.goal,
           "ranks": group.world_size,
           "num_envs": cfg.num_envs,
           "elapsed_seconds": elapsed,
@@ -349,6 +372,7 @@ def train_group(
               "asset_sha256": robot.asset_sha256,
               "starts_sha256": starts_digest,
               "update": update,
+              "goal": cfg.goal,
               "hidden": cfg.hidden,
               "episode_steps": cfg.episode_steps,
               "stand_steps": cfg.stand_steps,
@@ -363,6 +387,54 @@ def train_group(
       break
 
 
+def _save_successful_rollouts(
+  directory: Path,
+  env: RecoveryEnv,
+  starts: RecoveryStarts,
+  offset: int,
+  positions: list[Tensor],
+  successful_steps: Tensor,
+  goal: str,
+) -> list[dict]:
+  """Export reset-through-success clips and the first sustained goal frame."""
+  results = []
+  steps = successful_steps.tolist()
+  data = torch.stack(positions).cpu().numpy()
+  name = "standing" if goal == "stand" else "crouch"
+  step_key = f"first_sustained_{name}_step"
+  for world, success_step in enumerate(steps):
+    if success_step < env.stand_steps:
+      continue
+    index = offset + world
+    label = starts.labels[int(starts.class_ids[index])]
+    first_goal_step = success_step - env.stand_steps + 1
+    output = directory / f"rollout_{index:04d}.npz"
+    with output.open("xb") as stream:
+      np.savez_compressed(
+        stream,
+        qpos=data[: success_step + 1, world],
+        robot_joint_names=np.asarray(env.robot.joint_names),
+        robot_name="q1_v3",
+        root_quat_order="wxyz",
+        fps=50.0,
+        pose_class=label,
+        start_index=index,
+        successful_step=success_step,
+        **{step_key: first_goal_step},
+      )
+    results.append(
+      {
+        "path": str(output),
+        "pose_class": label,
+        step_key: first_goal_step,
+        f"seconds_to_{name}": first_goal_step / 50,
+        "successful_step": success_step,
+        "dynamic_token_slots_at_25hz": (first_goal_step + 1) // 2,
+      }
+    )
+  return results
+
+
 @torch.no_grad()
 def evaluate(cfg: EvalCfg) -> None:
   if min(cfg.num_envs, cfg.cpu_threads) < 1:
@@ -374,8 +446,12 @@ def evaluate(cfg: EvalCfg) -> None:
   robot = Q1Robot(cfg.robot_xml).to(device)
   starts = RecoveryStarts.load(cfg.starts, robot, device)
   payload = checkpoint_on(cfg.checkpoint, robot, device)
+  goal = payload.get("goal", "stand")
+  if cfg.balance_handoff and goal != "stand":
+    raise ValueError("The upright balance handoff requires a standing checkpoint")
   local_envs = min(len(starts.states), cfg.num_envs)
-  env = RecoveryEnv(
+  env_class = CrouchRecoveryEnv if goal == "crouch" else RecoveryEnv
+  env = env_class(
     robot, starts, local_envs, device, payload["episode_steps"], payload["stand_steps"]
   )
   model = ActorCritic(env.actor_obs_dim, env.critic_obs_dim, 22, payload["hidden"]).to(
@@ -388,6 +464,9 @@ def evaluate(cfg: EvalCfg) -> None:
   longest_hold = torch.zeros_like(passed, dtype=torch.long)
   peak_height = starts.states[:, 2].clone()
   handoff_reached = torch.zeros_like(passed)
+  recorded: list[dict] = []
+  if cfg.record_success_dir is not None:
+    cfg.record_success_dir.mkdir(parents=True, exist_ok=False)
   for start in range(0, len(starts.states), local_envs):
     current = (ids + start).clamp_max(len(starts.states) - 1)
     valid = min(local_envs, len(starts.states) - start)
@@ -398,13 +477,21 @@ def evaluate(cfg: EvalCfg) -> None:
     handoff = BalanceHandoff(env) if cfg.balance_handoff else None
     hold = torch.zeros_like(ids)
     height = starts.states[current, 2].clone()
-    for _ in range(payload["episode_steps"]):
+    positions = (
+      [env.simulator.qpos.clone()] if cfg.record_success_dir is not None else []
+    )
+    successful_steps = torch.zeros_like(ids)
+    for step in range(1, payload["episode_steps"] + 1):
       action = model.deterministic(obs)
       if handoff is not None:
         action, active = handoff.action(action)
         used_handoff |= active & ~finished
       obs, _, _, stood_up, timeout = env.step(action)
-      success |= stood_up & ~finished
+      just_succeeded = stood_up & ~finished
+      success |= just_succeeded
+      if cfg.record_success_dir is not None:
+        positions.append(env.simulator.qpos.clone())
+        successful_steps = torch.where(just_succeeded, step, successful_steps)
       hold = torch.where(finished, hold, torch.maximum(hold, env.stand_count))
       height = torch.where(
         finished, height, torch.maximum(height, env.simulator.qpos[:, 2])
@@ -416,6 +503,18 @@ def evaluate(cfg: EvalCfg) -> None:
     longest_hold[start : start + valid] = hold[:valid]
     peak_height[start : start + valid] = height[:valid]
     handoff_reached[start : start + valid] = used_handoff[:valid]
+    if cfg.record_success_dir is not None:
+      recorded.extend(
+        _save_successful_rollouts(
+          cfg.record_success_dir,
+          env,
+          starts,
+          start,
+          positions,
+          successful_steps[:valid],
+          goal,
+        )
+      )
 
   nclasses = len(starts.labels)
   success = torch.zeros(nclasses, dtype=torch.long, device=device)
@@ -424,7 +523,7 @@ def evaluate(cfg: EvalCfg) -> None:
   classes = pose_counts(success, completed, starts.labels)
   for class_id, label in enumerate(starts.labels):
     mask = starts.class_ids == class_id
-    classes[label]["longest_stand_seconds"] = float(longest_hold[mask].max()) * 0.02
+    classes[label][f"longest_{goal}_seconds"] = float(longest_hold[mask].max()) * 0.02
     classes[label]["mean_peak_pelvis_height_m"] = float(peak_height[mask].mean())
     if cfg.balance_handoff:
       classes[label]["handoff_episodes"] = int(handoff_reached[mask].sum())
@@ -433,10 +532,13 @@ def evaluate(cfg: EvalCfg) -> None:
     "start_bank": str(cfg.starts),
     "stand_steps": payload["stand_steps"],
     "episode_steps": payload["episode_steps"],
+    "goal": goal,
     "per_pose_class": classes,
   }
   if cfg.balance_handoff:
     result["balance_handoff"] = True
+  if cfg.record_success_dir is not None:
+    result["successful_rollouts"] = recorded
   cfg.output.parent.mkdir(parents=True, exist_ok=True)
   with cfg.output.open("x") as stream:
     stream.write(json.dumps(result, indent=2) + "\n")
