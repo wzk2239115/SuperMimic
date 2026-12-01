@@ -199,9 +199,9 @@ class Support:
 
 
 class SupportMeter:
-  def __init__(self, env: RecoveryEnv) -> None:
-    self.model = env.simulator.cpu_models[0]
-    self.live = env.simulator.cpu_data[0]
+  def __init__(self, env: RecoveryEnv, world: int = 0) -> None:
+    self.model = env.simulator.cpu_models[world]
+    self.live = env.simulator.cpu_data[world]
     self.scratch = mujoco.MjData(self.model)
     self.foot_bodies = [
       self.model.body(f"{side}_ankle_roll_link").id for side in ("left", "right")

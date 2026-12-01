@@ -125,16 +125,13 @@ def compare_reports(baseline: dict, hybrid: dict, horizon: int) -> dict:
   }
 
 
-def run(args: argparse.Namespace) -> None:
-  from generate_q1_random_falls import generate
-  from report_q1_floor_run import summarize_run
-
+def original_policies(
+  source: Path, args: argparse.Namespace
+) -> tuple[Path, Path, Path, Path, Path, int]:
   from supermimic.recovery_deep_distill import digest
-  from supermimic.recovery_fall_eval import pose_keys
   from supermimic.recovery_train import checkpoint_on
   from supermimic.robot import Q1Robot
 
-  source = args.run_dir.resolve()
   chosen = json.loads((source / "test.json").read_text())
   checkpoint = source / "learner" / f"recovery_{int(chosen['update'])}.pt"
   payload = checkpoint_on(checkpoint, Q1Robot(XML), "cpu")
@@ -154,6 +151,17 @@ def run(args: argparse.Namespace) -> None:
       raise ValueError(
         "Use the micro and standing teachers that produced the training demonstration"
       )
+  return checkpoint, demo, micro, deep, refs, int(payload["episode_steps"])
+
+
+def run(args: argparse.Namespace) -> None:
+  from generate_q1_random_falls import generate
+  from report_q1_floor_run import summarize_run
+
+  from supermimic.recovery_fall_eval import pose_keys
+
+  source = args.run_dir.resolve()
+  checkpoint, _, micro, deep, refs, horizon = original_policies(source, args)
   work = Path(tempfile.mkdtemp(prefix="handoff-check-", dir=source))
   print(f"诊断目录 {work}", flush=True)
   original = summarize_run(source)
@@ -216,7 +224,7 @@ def run(args: argparse.Namespace) -> None:
   baseline, hybrid = (
     json.loads((work / f"{name}.json").read_text()) for name in commands
   )
-  summary = compare_reports(baseline, hybrid, payload["episode_steps"])
+  summary = compare_reports(baseline, hybrid, horizon)
   summary["hybrid_failures"] = dict(
     Counter(r["failure"] for r in hybrid["episodes"] if not r["stand_passed"])
   )

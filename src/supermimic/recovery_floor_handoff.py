@@ -53,6 +53,10 @@ class Attempt:
     self.lift_run = self.longest_lift = 0
     self.support_handoff = self.lift_handoff = None
     self.loaded_prefix = 0
+    self.missing_hull = self.defined_margin = self.positive_margin = (
+      self.margin_passed
+    ) = 0
+    self.max_margin_m = None
     self.contact_failures: Counter = Counter()
     self.gate_failures: Counter = Counter()
     self.lift_in_band = 0
@@ -107,6 +111,18 @@ class Attempt:
       self.basin_run = self.basin_run + 1 if not any(failed.values()) else 0
       self.longest_basin = max(self.longest_basin, self.basin_run)
       margin = sample.capture_margin_m
+      if margin is None:
+        self.missing_hull += 1
+      elif math.isfinite(margin):
+        self.defined_margin += 1
+        self.positive_margin += int(margin > 0)
+        self.margin_passed += int(margin >= self.cfg.capture_margin_m)
+        self.max_margin_m = (
+          margin if self.max_margin_m is None else max(self.max_margin_m, margin)
+        )
+      else:
+        self.stop_reason = "simulation_or_policy_error"
+        return
       rank = (
         -sum(failed.values()),
         self.basin_run,
@@ -164,6 +180,11 @@ class Attempt:
       "first_micro_lift_step": self.lift_handoff,
       "longest_basin_steps": self.longest_basin,
       "loaded_bilateral_prefix_steps": self.loaded_prefix,
+      "loaded_missing_hull_steps": self.missing_hull,
+      "loaded_defined_margin_steps": self.defined_margin,
+      "loaded_positive_margin_steps": self.positive_margin,
+      "loaded_margin_pass_steps": self.margin_passed,
+      "max_loaded_capture_margin_m": self.max_margin_m,
       "prefix_contact_failure_steps": dict(self.contact_failures),
       "gate_failure_steps": dict(self.gate_failures),
       "best_loaded_prefix_state": self.best_supported_state,
@@ -198,6 +219,136 @@ def evaluate_rows(cfg: Config, indices: list[int], examples: set[int]) -> list[d
   return recovery_fall_eval.evaluate_rows(cfg, indices, examples, controllers)
 
 
+def prefix_metrics(rows: list[dict]) -> dict:
+  """Aggregate exact CPU measurements; the support-frame counts can overlap."""
+  margins = [
+    row["max_loaded_capture_margin_m"]
+    for row in rows
+    if row["max_loaded_capture_margin_m"] is not None
+  ]
+  failed_checks = Counter()
+  for row in rows:
+    failed_checks.update(row["gate_failure_steps"])
+  return {
+    "starts": len(rows),
+    "supported": sum(row["first_bilateral_support_step"] is not None for row in rows),
+    "handoff_triggered": sum(
+      row["first_support_handoff_step"] is not None for row in rows
+    ),
+    "teacher_lift_completed": sum(
+      row["first_micro_lift_step"] is not None for row in rows
+    ),
+    "stood": sum(row["stand_passed"] for row in rows),
+    "numeric_failures": sum(
+      row["failure"] == "simulation_or_policy_error" for row in rows
+    ),
+    "longest_ready_streak_steps": max(row["longest_basin_steps"] for row in rows),
+    "starts_with_defined_margin": sum(
+      row["loaded_defined_margin_steps"] > 0 for row in rows
+    ),
+    "starts_with_passing_margin": sum(
+      row["loaded_margin_pass_steps"] > 0 for row in rows
+    ),
+    "starts_with_ready_tick": sum(row["longest_basin_steps"] > 0 for row in rows),
+    "loaded_prefix_steps": sum(row["loaded_bilateral_prefix_steps"] for row in rows),
+    "loaded_missing_hull_steps": sum(row["loaded_missing_hull_steps"] for row in rows),
+    "loaded_defined_margin_steps": sum(
+      row["loaded_defined_margin_steps"] for row in rows
+    ),
+    "loaded_positive_margin_steps": sum(
+      row["loaded_positive_margin_steps"] for row in rows
+    ),
+    "loaded_margin_pass_steps": sum(row["loaded_margin_pass_steps"] for row in rows),
+    "max_loaded_capture_margin_m": max(margins, default=None),
+    "failures_on_loaded_steps": dict(failed_checks),
+  }
+
+
+def compare_prefixes(baseline: dict, candidate: dict) -> dict:
+  """Compare a frozen floor policy and its support specialist on identical falls."""
+  if (
+    baseline["prefix_goal"] != "floor_recovery"
+    or candidate["prefix_goal"] != "support_handoff"
+    or candidate["source_checkpoint_sha256"] != baseline["checkpoint_sha256"]
+    or candidate["source_train_sha256"] != baseline["training_sha256"]
+    or candidate["source_update"] != baseline["update"]
+  ):
+    raise ValueError("Expected the specialist and its own original floor checkpoint")
+  fixed = (
+    "episode_steps",
+    "heldout_sha256",
+    "robot_asset_sha256",
+    "micro_checkpoint_sha256",
+    "deep_starts_sha256",
+    "deep_checkpoint_sha256",
+    "required_stand_steps",
+    "support_handoff_dwell_steps",
+    "capture_margin_m",
+  )
+  if (
+    any(baseline[k] != candidate[k] for k in fixed)
+    or baseline["support_handoff_dwell_steps"] != 10
+    or baseline["capture_margin_m"] != 0.005
+    or baseline["required_stand_steps"] != 100
+    or not all(report["checked_pose_overlap"] for report in (baseline, candidate))
+  ):
+    raise ValueError(
+      "Compare disjoint starts with the same fixed teachers, horizon and original gates"
+    )
+
+  def ordered(report: dict) -> list[dict]:
+    rows = sorted(report["episodes"], key=lambda row: row["start_index"])
+    if len(rows) != report["evaluated_starts"] or [
+      r["start_index"] for r in rows
+    ] != list(range(len(rows))):
+      raise ValueError("Expected one completed evaluation per start")
+    return rows
+
+  old, new = ordered(baseline), ordered(candidate)
+  if not old or [r["pose_class"] for r in old] != [r["pose_class"] for r in new]:
+    raise ValueError("Expected the same physical starts for both policies")
+  per_pose = {}
+  for label in sorted({r["pose_class"] for r in old}):
+    entry = {}
+    for name, rows in (("baseline", old), ("specialist", new)):
+      subset = [r for r in rows if r["pose_class"] == label]
+      entry[name] = {
+        key: n
+        for key, n in prefix_metrics(subset).items()
+        if key
+        in (
+          "starts",
+          "supported",
+          "handoff_triggered",
+          "teacher_lift_completed",
+          "stood",
+        )
+      }
+    per_pose[label] = entry
+
+  changed = {}
+  for key in ("first_support_handoff_step", "stand_passed"):
+    improved, regressed = [], []
+    for a, b in zip(old, new, strict=True):
+      if bool(b[key]) and not a[key]:
+        improved.append(b["start_index"])
+      if bool(a[key]) and not b[key]:
+        regressed.append(b["start_index"])
+    changed[key] = {"gained_start_indices": improved, "lost_start_indices": regressed}
+
+  return {
+    "baseline_update": baseline["update"],
+    "specialist_update": candidate["update"],
+    "evaluated_starts": len(old),
+    "episode_steps": baseline["episode_steps"],
+    "heldout_sha256": baseline["heldout_sha256"],
+    "baseline": prefix_metrics(old),
+    "specialist": prefix_metrics(new),
+    "paired_changes": changed,
+    "per_pose": per_pose,
+  }
+
+
 def run(cfg: Config) -> dict:
   if (
     cfg.basin_steps < 1
@@ -215,7 +366,12 @@ def run(cfg: Config) -> dict:
     "deep_starts_sha256": digest(cfg.deep_starts),
     "deep_checkpoint_sha256": digest(cfg.deep_checkpoint),
   }
-  return recovery_fall_eval.run(cfg, evaluate_rows, experiment=metadata)
+  return recovery_fall_eval.run(
+    cfg,
+    evaluate_rows,
+    experiment=metadata,
+    allowed_goals=("floor_recovery", "support_handoff"),
+  )
 
 
 if __name__ == "__main__":

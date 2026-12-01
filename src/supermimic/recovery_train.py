@@ -16,9 +16,15 @@ from torch import Tensor
 from supermimic.checkpoint import StopRequest, atomic_save
 from supermimic.distributed import Distributed
 from supermimic.recovery_balance import BalanceHandoff, balance_demonstrations
+from supermimic.recovery_basin import BasinRecoveryEnv
 from supermimic.recovery_crouch import CrouchRecoveryEnv
 from supermimic.recovery_env import RecoveryEnv
-from supermimic.recovery_floor import RESET_MIXES, FloorRecoveryEnv, FloorStartSampler
+from supermimic.recovery_floor import (
+  FLOOR_CLASSES,
+  RESET_MIXES,
+  FloorRecoveryEnv,
+  FloorStartSampler,
+)
 from supermimic.recovery_micro_lift import MicroLiftRecoveryEnv
 from supermimic.recovery_ppo import ActorCritic, RolloutBatch, compute_gae, update_ppo
 from supermimic.recovery_starts import RecoveryStarts
@@ -26,6 +32,7 @@ from supermimic.recovery_token_actor import FloorActorCritic, load_demonstration
 from supermimic.robot import Q1Robot
 
 FORMAT = "q1-recovery-ppo-v1"
+TOKEN_GOALS = ("floor_recovery", "support_handoff")
 FALLEN = ("face_up", "face_down", "left_side", "right_side", "folded")
 
 
@@ -35,7 +42,9 @@ class TrainCfg:
   starts: Path
   output_dir: Path
   device: str = "cpu"
-  goal: Literal["stand", "crouch", "micro_lift", "floor_recovery"] = "stand"
+  goal: Literal[
+    "stand", "crouch", "micro_lift", "floor_recovery", "support_handoff"
+  ] = "stand"
   demonstration: Path | None = None
   """Successful floor-to-standing teacher episode with action and token labels."""
   imitation_updates: int = 300
@@ -119,9 +128,7 @@ def pose_counts(success: Tensor, completed: Tensor, labels: tuple[str, ...]) -> 
 
 
 def policy_from_checkpoint(payload: dict, env: RecoveryEnv, device: str) -> ActorCritic:
-  architecture = (
-    FloorActorCritic if payload.get("goal") == "floor_recovery" else ActorCritic
-  )
+  architecture = FloorActorCritic if payload.get("goal") in TOKEN_GOALS else ActorCritic
   model = architecture(
     env.actor_obs_dim,
     env.critic_obs_dim,
@@ -134,9 +141,29 @@ def policy_from_checkpoint(payload: dict, env: RecoveryEnv, device: str) -> Acto
   return model
 
 
+def support_start_sampler(starts: RecoveryStarts) -> FloorStartSampler:
+  """Draw physical reset classes independent of the number of stored frames."""
+  falls = [label for label in FLOOR_CLASSES if label in starts.labels]
+  if not falls:
+    raise ValueError("Support-handoff training needs floor starts")
+  approach_names = {"approach", *(f"approach_{pose}" for pose in FLOOR_CLASSES)}
+  approach = [label for label in starts.labels if label in approach_names]
+  prefixes = ["demo_prefix"] if "demo_prefix" in starts.labels else []
+  groups = [(falls, 0.40), (approach, 0.40), (prefixes, 0.20)]
+  weights = starts.states.new_zeros(len(starts.states))
+  for labels, share in groups:
+    for label in labels:
+      rows = starts.pool((label,))
+      weights[rows] = share / (len(labels) * rows.numel())
+  cumulative = weights.cumsum(0)
+  return FloorStartSampler(cumulative / cumulative[-1])
+
+
 def build_pools(
   cfg: TrainCfg, starts: RecoveryStarts
 ) -> dict[str, Tensor | FloorStartSampler]:
+  if cfg.goal == "support_handoff":
+    return {"support_handoff": support_start_sampler(starts)}
   if cfg.goal == "floor_recovery":
     return {stage: FloorStartSampler.build(starts, stage) for stage in RESET_MIXES}
   if cfg.start_class is not None:
@@ -158,6 +185,8 @@ def build_pools(
 
 
 def stage_for(update: int, cfg: TrainCfg) -> str:
+  if cfg.goal == "support_handoff":
+    return "support_handoff"
   if cfg.goal == "floor_recovery":
     if update > cfg.reverse_updates:
       return "random_falls"
@@ -287,10 +316,12 @@ def train(cfg: TrainCfg) -> None:
     cfg.crouch_balance_weight and cfg.goal != "crouch"
   ):
     raise ValueError("Nonzero crouch balance weight in [0,1] requires --goal crouch")
-  if cfg.demonstration is not None and cfg.goal != "floor_recovery":
-    raise ValueError("A recovery demonstration requires --goal floor_recovery")
-  if cfg.goal == "floor_recovery":
-    if cfg.init_actor or cfg.start_class:
+  if cfg.demonstration is not None and cfg.goal not in TOKEN_GOALS:
+    raise ValueError("A token demonstration requires a floor or support-handoff goal")
+  if cfg.goal == "support_handoff" and cfg.stand_steps != 10:
+    raise ValueError("Use --stand-steps 10 for the live support handoff")
+  if cfg.goal in TOKEN_GOALS:
+    if (cfg.goal == "floor_recovery" and cfg.init_actor) or cfg.start_class:
       raise ValueError(
         "Floor recovery uses its own token actor and multi-pose start sampler"
       )
@@ -342,7 +373,9 @@ def train_group(
     if cfg.balance_imitation and not cfg.resume:
       balance_starts = starts.pool(("upright",))
     env_args = (robot, starts, num_envs, device, cfg.episode_steps, cfg.stand_steps)
-    if cfg.goal == "floor_recovery":
+    if cfg.goal == "support_handoff":
+      env = BasinRecoveryEnv(*env_args, randomize=cfg.randomize)
+    elif cfg.goal == "floor_recovery":
       env = FloorRecoveryEnv(*env_args, randomize=cfg.randomize)
     elif cfg.goal == "crouch":
       env = CrouchRecoveryEnv(
@@ -358,7 +391,7 @@ def train_group(
       )
     else:
       env = RecoveryEnv(*env_args, randomize=cfg.randomize)
-    architecture = FloorActorCritic if cfg.goal == "floor_recovery" else ActorCritic
+    architecture = FloorActorCritic if cfg.goal in TOKEN_GOALS else ActorCritic
     demonstration = (
       load_demonstration(cfg.demonstration, robot, device)
       if cfg.demonstration
@@ -371,10 +404,36 @@ def train_group(
       cfg.hidden,
       fixed_action_std=cfg.fixed_action_std,
     ).to(device)
+    source_metadata = {}
+    if cfg.goal == "support_handoff" and demonstration:
+      source_metadata["demonstration_sha256"] = demonstration.sha256
     if cfg.init_actor:
       initial = checkpoint_on(cfg.init_actor, robot, device)
       if initial["hidden"] != cfg.hidden:
         raise ValueError("Initialized actor must match the requested model width")
+      if cfg.goal == "support_handoff":
+        if initial.get("goal") != "floor_recovery":
+          raise ValueError(
+            "Initialize support_handoff from a floor_recovery token actor"
+          )
+        if demonstration and demonstration.sha256 != initial.get(
+          "demonstration_sha256"
+        ):
+          raise ValueError("Prefix imitation requires the original floor demonstration")
+        with cfg.init_actor.open("rb") as stream:
+          parent_digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        source_metadata = {
+          "source_checkpoint_sha256": parent_digest,
+          "source_train_sha256": initial["starts_sha256"],
+          "source_episode_steps": initial["episode_steps"],
+          "source_update": initial["update"],
+          "demonstration_sha256": initial.get("demonstration_sha256"),
+        }
+        with torch.no_grad():
+          if initial.get("fixed_action_std") is not None:
+            model.log_std.fill_(math.log(initial["fixed_action_std"]))
+          else:
+            model.log_std.copy_(initial["model"]["log_std"])
       actor = {
         key.removeprefix("actor."): value
         for key, value in initial["model"].items()
@@ -415,6 +474,20 @@ def train_group(
         raise ValueError(
           "Resume requires the original demonstration and floor curriculum duration"
         )
+      if cfg.goal == "support_handoff":
+        for key in (
+          "source_checkpoint_sha256",
+          "source_train_sha256",
+          "source_episode_steps",
+          "source_update",
+          "demonstration_sha256",
+        ):
+          if key in payload:
+            source_metadata[key] = payload[key]
+        if demonstration and demonstration.sha256 != source_metadata.get(
+          "demonstration_sha256"
+        ):
+          raise ValueError("Prefix imitation requires the original demonstration")
       model.load_state_dict(payload["model"])
       optimizer.load_state_dict(payload["optimizer"])
       for param_group in optimizer.param_groups:
@@ -433,12 +506,22 @@ def train_group(
     assert isinstance(model, FloorActorCritic)
 
     def sample_imitation_loss() -> Tensor:
+      if cfg.goal == "support_handoff":
+        prefix = demonstration.phase_rows[0]
+        indices = prefix[
+          torch.randint(len(prefix), (cfg.imitation_batch_size,), device=device)
+        ]
+        return model.fit_demonstration_loss(
+          demonstration.observations[indices],
+          demonstration.actions[indices],
+          torch.zeros_like(indices),
+        )
       return model.fit_demonstration_loss(
         *demonstration.sample(cfg.imitation_batch_size)
       )
 
     auxiliary_loss = sample_imitation_loss
-    if not cfg.resume:
+    if not cfg.resume and cfg.goal != "support_handoff":
       parameters = tuple(model.actor.parameters())
       for step in range(cfg.imitation_updates):
         group.begin_update()
@@ -529,6 +612,7 @@ def train_group(
               "format": FORMAT,
               "asset_sha256": robot.asset_sha256,
               "starts_sha256": starts_digest,
+              **source_metadata,
               **(
                 {
                   "demonstration_sha256": demonstration.sha256
@@ -575,6 +659,7 @@ def _save_successful_rollouts(
   name = {
     "stand": "standing",
     "floor_recovery": "standing",
+    "support_handoff": "support_handoff",
     "crouch": "crouch",
     "micro_lift": "micro_lift",
   }[goal]
@@ -642,6 +727,8 @@ def evaluate(cfg: EvalCfg) -> None:
       max_height_m=payload["micro_lift_max_height_m"],
       balance_weight=payload["micro_lift_balance_weight"],
     )
+  elif goal == "support_handoff":
+    env = BasinRecoveryEnv(*env_args)
   elif goal == "floor_recovery":
     env = FloorRecoveryEnv(*env_args)
   else:

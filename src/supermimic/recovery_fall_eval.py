@@ -31,6 +31,8 @@ class Config:
   output: Path
   train_starts: Path | None = None
   """When provided, verify the training archive fingerprint and disjoint poses."""
+  episode_steps: int | None = None
+  """Optional cross-check of the full floor-to-stand evaluation horizon."""
   trace_dir: Path | None = None
   """Save every successful replay and the first example from each pose class."""
   workers: int = 1
@@ -65,6 +67,26 @@ def verify_banks(cfg: Config, training_digest: str) -> str:
   return heldout_digest
 
 
+def evaluation_horizon(cfg: Config, payload: dict) -> int:
+  # A dedicated support policy can be trained on short episodes. Its full-chain
+  # evaluation inherits the original floor policy's time budget at initialization.
+  key = (
+    "source_episode_steps"
+    if payload.get("goal") == "support_handoff"
+    else "episode_steps"
+  )
+  if key not in payload:
+    raise ValueError(
+      "Full-chain comparison requires a specialist initialized from a floor checkpoint"
+    )
+  horizon = int(payload[key])
+  if horizon < STAND_STEPS or (
+    cfg.episode_steps is not None and cfg.episode_steps != horizon
+  ):
+    raise ValueError(f"Expected a full floor evaluation horizon of {horizon} steps")
+  return horizon
+
+
 @torch.inference_mode()
 def evaluate_rows(
   cfg: Config, indices: list[int], examples: set[int], controller_factory=None
@@ -73,7 +95,7 @@ def evaluate_rows(
   robot = Q1Robot(cfg.robot_xml)
   starts = RecoveryStarts.load(cfg.starts, robot, "cpu")
   payload = checkpoint_on(cfg.checkpoint, robot, "cpu")
-  episode_steps = int(payload["episode_steps"])
+  episode_steps = evaluation_horizon(cfg, payload)
   env = FloorRecoveryEnv(robot, starts, 1, "cpu", episode_steps, STAND_STEPS)
   model = policy_from_checkpoint(payload, env, "cpu")
   if not isinstance(model, FloorActorCritic):
@@ -234,7 +256,11 @@ def aggregate(rows: list[dict]) -> dict:
 
 
 def run(
-  cfg: Config, row_evaluator=evaluate_rows, *, experiment: dict | None = None
+  cfg: Config,
+  row_evaluator=evaluate_rows,
+  *,
+  experiment: dict | None = None,
+  allowed_goals: tuple[str, ...] = ("floor_recovery",),
 ) -> dict:
   if cfg.workers < 1:
     raise ValueError("CPU worker count must be positive")
@@ -245,8 +271,12 @@ def run(
   if set(starts.labels).difference(FLOOR_CLASSES):
     raise ValueError("Evaluate only fallen starts from the six physical pose classes")
   payload = checkpoint_on(cfg.checkpoint, robot, "cpu")
-  if payload.get("goal") != "floor_recovery":
-    raise ValueError("Expected a floor_recovery policy checkpoint")
+  goal = payload.get("goal")
+  if goal not in allowed_goals:
+    raise ValueError(f"Expected one of {allowed_goals} for the floor controller")
+  if goal == "support_handoff" and cfg.train_starts is None:
+    raise ValueError("Provide the specialist training bank to check pose overlap")
+  horizon = evaluation_horizon(cfg, payload)
   heldout_digest = verify_banks(cfg, payload["starts_sha256"])
   if cfg.trace_dir is not None:
     cfg.trace_dir.mkdir(parents=True, exist_ok=False)
@@ -275,7 +305,19 @@ def run(
     "training_sha256": payload["starts_sha256"],
     "checked_pose_overlap": cfg.train_starts is not None,
     "device": "cpu",
-    "episode_steps": int(payload["episode_steps"]),
+    "episode_steps": horizon,
+    "training_episode_steps": int(payload["episode_steps"]),
+    "prefix_goal": goal,
+    "robot_asset_sha256": robot.asset_sha256,
+    "checkpoint_sha256": digest(cfg.checkpoint),
+    **(
+      {
+        key: payload[key]
+        for key in ("source_checkpoint_sha256", "source_train_sha256", "source_update")
+      }
+      if goal == "support_handoff"
+      else {}
+    ),
     **(experiment or {}),
     "evaluated_starts": len(rows),
     "stand_passed": summary["stand_passed"],

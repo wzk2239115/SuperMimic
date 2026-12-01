@@ -468,3 +468,24 @@ PPO 从示范中间状态和独立生成的倒地状态采样，逐渐把倒地�
 脚本打印的 `handoff-check-*/summary.json` 给出交接、抬升、站稳的次数和每类卧姿结果。
 详情见 `baseline.json` 与 `hybrid.json`，对应的回放在 `baseline-traces/` 与
 `hybrid-traces/`。后续调整后的最终成功率应再用新种子验收。
+
+#### 八卡短训从地面进入稳定支撑
+
+当双脚已经短暂承重、抬升控制器始终未接手时，可在八卡服务器用原实验目录启动短训。
+
+```sh
+/path/to/.venv-a6000/bin/python -u tools/run_q1_support_8gpu.py \
+  --run-dir /path/to/q1-floor-8gpu-run --train-seconds 180
+```
+
+脚本继承原实验选中的动作策略，在原训练库中重放 24 个倒地起点，保存接近支撑时的
+姿态、速度和上一拍关节目标，再与原始倒地起点和成功示范的前段混合训练。新目标使用
+承重足底接触点构成的多边形，要求动态平衡余量至少 5 毫米，且躯干、速度、骨盆高度
+和双脚承重连续 10 拍达标。八卡预设共 1024 个环境。180 秒是训练预算，准备起点、
+首次编译和最终评估的实际用时取决于机器。
+
+在新生成的六类共 12 个卧姿上，CPU 分别运行原策略和本轮最后一个 checkpoint。
+两者接同一套抬升与站立控制器，使用相同时间预算和站稳判据。`comparison.json`
+并列记录每组的 `handoff_triggered`、`teacher_lift_completed` 和 `stood`，
+并区分缺少可用支撑面的帧与已算出余量的帧。每个样例的轨迹在本次输出目录的
+`baseline-traces/` 和 `specialist-traces/` 中。
