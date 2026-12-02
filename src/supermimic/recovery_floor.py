@@ -22,12 +22,33 @@ RESET_MIXES = {
 }
 
 
+def posture_features(q: Tensor) -> Tensor:
+  """Root height, body-frame vertical and mean-square-scaled joint angles."""
+  w, x, y, z = q[:, 3:7].unbind(1)
+  gravity = torch.stack(
+    [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)], 1
+  )
+  return torch.cat((q[:, 2:3] * 3, gravity, q[:, 7:29] / 22**0.5), 1)
+
+
+def floor_difficulty(starts: RecoveryStarts) -> Tensor:
+  """Rank settled starts by proximity to the demonstrated ground-to-support phase."""
+  prefix = starts.pool(("demo_prefix",))
+  samples = torch.linspace(
+    0, len(prefix) - 1, min(len(prefix), 256), device=prefix.device
+  ).long()
+  states = posture_features(starts.states)
+  return torch.cdist(states, states[prefix[samples]]).amin(dim=1)
+
+
 @dataclass(frozen=True)
 class FloorStartSampler:
   cumulative: Tensor
 
   @classmethod
-  def build(cls, starts: RecoveryStarts, stage: str) -> "FloorStartSampler":
+  def build(
+    cls, starts: RecoveryStarts, stage: str, difficulty: Tensor | None = None
+  ) -> "FloorStartSampler":
     floor = [name for name in FLOOR_CLASSES if name in starts.labels]
     if not floor:
       raise ValueError("Floor recovery requires independently generated floor starts")
@@ -39,6 +60,18 @@ class FloorStartSampler:
       if name in starts.labels:
         rows = starts.pool((name,))
         weights[rows] = share / rows.numel()
+        if difficulty is not None and name in floor and stage != "random_falls":
+          # Keep 10% uniform within the class even in its easiest stage.
+          fraction = {
+            "stand_from_support": 0.25,
+            "rise_from_support": 0.50,
+            "link_floor_to_rise": 0.75,
+          }[stage]
+          close = rows[
+            difficulty[rows].argsort()[: max(1, round(len(rows) * fraction))]
+          ]
+          weights[rows] *= 0.10
+          weights[close] += 0.90 * share / len(close)
     cumulative = weights.cumsum(dim=0)
     return cls(cumulative / cumulative[-1])
 
@@ -90,4 +123,30 @@ class FloorRecoveryEnv(MicroLiftRecoveryEnv):
     before = self._supported_progress()
     obs, critic, reward, success, timeout = super().step(action)
     reward += 0.35 * (self._supported_progress() - before)
+    return obs, critic, reward, success, timeout
+
+
+class GuidedFloorEnv(FloorRecoveryEnv):
+  """Reward progress toward verified recovery postures, independent of world position and heading."""
+
+  def set_reference(self, poses, progress):
+    features = posture_features(poses)
+    self.anchor_transpose = features.T.contiguous()
+    self.anchor_norm = features.square().sum(1)
+    self.progress = progress
+
+  def reference_potential(self, q):
+    x = posture_features(q)
+    dist2 = (
+      x.square().sum(1, keepdim=True)
+      + self.anchor_norm
+      - 2 * (x @ self.anchor_transpose)
+    ).clamp_min(0)
+    return (self.progress / (1 + 2 * dist2)).amax(1)
+
+  @torch.no_grad()
+  def step(self, action):
+    before = self.reference_potential(self.simulator.qpos)
+    obs, critic, reward, success, timeout = super().step(action)
+    reward += 1.5 * (self.reference_potential(self.simulator.qpos) - before)
     return obs, critic, reward, success, timeout

@@ -92,6 +92,16 @@ def eval_command(
   return cmd
 
 
+def rank_validation(d: dict) -> tuple:
+  # Prioritize the worst-covered class, then total passes. Prefer the latest on ties.
+  rates = [row["success_rate"] for row in d["per_pose_class"].values()]
+  # Distinguish early checkpoints even when all standing counts are zero.
+  episodes = d["episodes"]
+  lift = sum(row["first_supported_lift_step"] is not None for row in episodes)
+  supported = sum(row["first_bilateral_support_step"] is not None for row in episodes)
+  return min(rates), d["stand_passed"], lift, supported, d["update"]
+
+
 def train_and_validate(run: Path, demo: Path, args: argparse.Namespace) -> None:
   target = run / "learner"
   train = [
@@ -193,13 +203,7 @@ def train_and_validate(run: Path, demo: Path, args: argparse.Namespace) -> None:
       else run / "validation" / f"step_{update}.json"
     )
     d = json.loads(path.read_text())
-    # Prioritize the worst-covered class, then total passes. Prefer the latest on ties.
-    rates = [row["success_rate"] for row in d["per_pose_class"].values()]
-    # Distinguish early checkpoints even when all standing counts are zero.
-    episodes = d["episodes"]
-    lift = sum(row["first_supported_lift_step"] is not None for row in episodes)
-    supported = sum(row["first_bilateral_support_step"] is not None for row in episodes)
-    return min(rates), d["stand_passed"], lift, supported, update
+    return rank_validation(d)
 
   best_step = max(scored, key=validation_score)
   print(f"独立测试使用第 {best_step} 轮。最终报告 {run / 'test.json'}", flush=True)

@@ -5,7 +5,12 @@ from pathlib import Path
 
 import torch
 
-from supermimic.recovery_floor import FloorRecoveryEnv, FloorStartSampler
+from supermimic.recovery_floor import (
+  FloorRecoveryEnv,
+  FloorStartSampler,
+  floor_difficulty,
+  posture_features,
+)
 from supermimic.recovery_starts import RecoveryStarts
 from supermimic.robot import Q1Robot
 
@@ -46,3 +51,35 @@ def test_floor_success_requires_loaded_feet_and_extended_knees():
   state[5, 3:5] = torch.tensor([math.cos(0.1), math.sin(0.1)])
   state[5, 7 + robot.joint_names.index("waist_roll_joint")] = 0.25
   assert env._is_standing(state).tolist() == [True, False, False, False, False, False]
+
+
+def test_guided_curriculum_expands_to_all_starts_in_each_class():
+  ids = torch.tensor([0] * 4 + [1] * 4 + [2, 3, 4])
+  states = torch.zeros(len(ids), 57)
+  states[:, 3] = 1
+  states[:8, 7] = torch.arange(4, dtype=torch.float32).repeat(2)
+  bank = RecoveryStarts(
+    states, ("face_up", "folded", "demo_prefix", "demo_micro", "demo_stand"), ids
+  )
+  difficulty = floor_difficulty(bank)
+  early = FloorStartSampler.build(bank, "stand_from_support", difficulty).cumulative
+  late = FloorStartSampler.build(bank, "random_falls", difficulty).cumulative
+  early = torch.diff(early, prepend=torch.zeros(1))
+  late = torch.diff(late, prepend=torch.zeros(1))
+  for first in (0, 4):
+    assert early[first] > 0.9 * 0.075
+    assert torch.all(early[first : first + 4] > 0)
+    torch.testing.assert_close(early[first : first + 4].sum(), torch.tensor(0.075))
+    torch.testing.assert_close(late[first : first + 4], torch.full((4,), 0.1))
+
+
+def test_posture_distance_ignores_heading_and_position_but_separates_back_and_belly():
+  states = torch.zeros(3, 29)
+  states[:, 2] = 0.18
+  # A prone 90-degree pitch, the same pose after world yaw, then opposite pitch.
+  c = math.sqrt(0.5)
+  states[:, 3:7] = torch.tensor([[c, 0, c, 0], [0.5, -0.5, 0.5, 0.5], [c, 0, -c, 0]])
+  states[1, :2] = torch.tensor([7.0, -4.0])
+  a, b, opposite = posture_features(states)
+  torch.testing.assert_close(a, b)
+  assert (a - opposite).square().sum() > 3.9

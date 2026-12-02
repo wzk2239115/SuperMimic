@@ -1,6 +1,7 @@
 """Proprioceptive skill selection and joint control for Q1 floor recovery."""
 
 import hashlib
+import json
 import math
 from dataclasses import dataclass
 from pathlib import Path
@@ -167,4 +168,60 @@ def load_demonstration(path: Path, robot: Q1Robot, device: str) -> Demonstration
       for i in range(len(PHASE_NAMES))
     ),
     sha256,
+  )
+
+
+def library_references(manifest: Path) -> list[tuple[Path, str]]:
+  records = json.loads(manifest.read_text())["references"]
+  entries = [(manifest.parent / r["path"], r["sha256"]) for r in records]
+  if not entries or len({sha for _, sha in entries}) != len(entries):
+    raise ValueError("Expected distinct references in the frozen Q1 library")
+  return entries
+
+
+def load_library(
+  manifest: Path, robot: Q1Robot, device: str
+) -> tuple[Demonstration, Tensor, Tensor]:
+  """Pool aligned phase labels across clips; never construct fictitious transitions between clips."""
+  clips, anchors, progress = [], [], []
+  rows = [[], [], []]
+  offset = 0
+  for path, expected in library_references(manifest):
+    clip = load_demonstration(path, robot, device)
+    if clip.sha256 != expected:
+      raise ValueError(f"Changed recovery demonstration: {path}")
+    with np.load(path, allow_pickle=False) as data:
+      poses = data["qpos"]
+      if (
+        poses.shape != (len(clip.actions), robot.model.nq)
+        or not np.isfinite(poses).all()
+      ):
+        raise ValueError(f"Invalid Q1 reference postures: {path}")
+      for phase, ids in enumerate(clip.phase_rows):
+        rows[phase].append(ids + offset)
+        ticks = ids.cpu().numpy()
+        samples = np.linspace(
+          0, len(ticks) - 1, min(len(ticks), (16, 8, 6)[phase]), dtype=int
+        )
+        anchors.extend(poses[ticks[samples]])
+        progress.extend(
+          np.interp(
+            samples,
+            [0, max(1, len(ticks) - 1)],
+            [(0.20, 0.72, 0.86)[phase], (0.72, 0.86, 1.0)[phase]],
+          )
+        )
+    clips.append(clip)
+    offset += len(clip.actions)
+  identity = hashlib.sha256(" ".join(c.sha256 for c in clips).encode()).hexdigest()
+  corpus = Demonstration(
+    torch.cat([c.observations for c in clips]),
+    torch.cat([c.actions for c in clips]),
+    tuple(torch.cat(r) for r in rows),
+    identity,
+  )
+  return (
+    corpus,
+    torch.as_tensor(np.asarray(anchors), device=device, dtype=torch.float32),
+    torch.tensor(progress, device=device, dtype=torch.float32),
   )

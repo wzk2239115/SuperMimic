@@ -24,11 +24,17 @@ from supermimic.recovery_floor import (
   RESET_MIXES,
   FloorRecoveryEnv,
   FloorStartSampler,
+  GuidedFloorEnv,
+  floor_difficulty,
 )
 from supermimic.recovery_micro_lift import MicroLiftRecoveryEnv
 from supermimic.recovery_ppo import ActorCritic, RolloutBatch, compute_gae, update_ppo
 from supermimic.recovery_starts import RecoveryStarts
-from supermimic.recovery_token_actor import FloorActorCritic, load_demonstration
+from supermimic.recovery_token_actor import (
+  FloorActorCritic,
+  load_demonstration,
+  load_library,
+)
 from supermimic.robot import Q1Robot
 
 FORMAT = "q1-recovery-ppo-v1"
@@ -47,6 +53,8 @@ class TrainCfg:
   ] = "stand"
   demonstration: Path | None = None
   """Successful floor-to-standing teacher episode with action and token labels."""
+  demonstration_library: Path | None = None
+  """Frozen verified Q1 references for multi-clip imitation and posture guidance."""
   imitation_updates: int = 300
   """Supervised warm-up updates before floor-recovery PPO when a demo is supplied."""
   imitation_batch_size: int = 256
@@ -165,7 +173,10 @@ def build_pools(
   if cfg.goal == "support_handoff":
     return {"support_handoff": support_start_sampler(starts)}
   if cfg.goal == "floor_recovery":
-    return {stage: FloorStartSampler.build(starts, stage) for stage in RESET_MIXES}
+    difficulty = floor_difficulty(starts) if cfg.demonstration_library else None
+    return {
+      stage: FloorStartSampler.build(starts, stage, difficulty) for stage in RESET_MIXES
+    }
   if cfg.start_class is not None:
     return {cfg.start_class: starts.pool((cfg.start_class,))}
   if cfg.goal == "micro_lift":
@@ -316,6 +327,10 @@ def train(cfg: TrainCfg) -> None:
     cfg.crouch_balance_weight and cfg.goal != "crouch"
   ):
     raise ValueError("Nonzero crouch balance weight in [0,1] requires --goal crouch")
+  if cfg.demonstration_library and (cfg.goal != "floor_recovery" or cfg.demonstration):
+    raise ValueError(
+      "A reference library requires floor_recovery and replaces a single demonstration"
+    )
   if cfg.demonstration is not None and cfg.goal not in TOKEN_GOALS:
     raise ValueError("A token demonstration requires a floor or support-handoff goal")
   if cfg.goal == "support_handoff" and cfg.stand_steps != 10:
@@ -367,6 +382,8 @@ def train_group(
 ) -> None:
   with group.checked("initialize recovery task"):
     torch.manual_seed(cfg.seed + group.rank)
+    if cfg.demonstration_library and device.startswith("cuda"):
+      torch.set_float32_matmul_precision("high")
     robot = Q1Robot(cfg.robot_xml).to(device)
     starts = RecoveryStarts.load(cfg.starts, robot, device)
     pools = build_pools(cfg, starts)
@@ -376,7 +393,8 @@ def train_group(
     if cfg.goal == "support_handoff":
       env = BasinRecoveryEnv(*env_args, randomize=cfg.randomize)
     elif cfg.goal == "floor_recovery":
-      env = FloorRecoveryEnv(*env_args, randomize=cfg.randomize)
+      floor_type = GuidedFloorEnv if cfg.demonstration_library else FloorRecoveryEnv
+      env = floor_type(*env_args, randomize=cfg.randomize)
     elif cfg.goal == "crouch":
       env = CrouchRecoveryEnv(
         *env_args, randomize=cfg.randomize, balance_weight=cfg.crouch_balance_weight
@@ -397,6 +415,11 @@ def train_group(
       if cfg.demonstration
       else None
     )
+    if cfg.demonstration_library:
+      demonstration, poses, progress = load_library(
+        cfg.demonstration_library, robot, device
+      )
+      env.set_reference(poses, progress)
     model = architecture(
       env.actor_obs_dim,
       env.critic_obs_dim,
@@ -444,6 +467,8 @@ def train_group(
     with cfg.starts.open("rb") as stream:
       starts_digest = hashlib.file_digest(stream, "sha256").hexdigest()
     first_update = 1
+    previous_seconds = 0.0
+    previous_steps = 0
     if cfg.resume:
       payload = checkpoint_on(cfg.resume, robot, device)
       if cfg.goal != payload.get("goal", "stand"):
@@ -492,7 +517,10 @@ def train_group(
       optimizer.load_state_dict(payload["optimizer"])
       for param_group in optimizer.param_groups:
         param_group["lr"] = cfg.learning_rate
+      previous_seconds = float(payload.get("training_seconds", 0.0))
       first_update = payload["update"] + 1
+      previous_steps = payload.get("global_env_steps")
+      torch.manual_seed(cfg.seed + group.rank + first_update * group.world_size)
       if first_update > cfg.updates:
         raise ValueError("Target updates must exceed the resumed checkpoint update")
     if group.main:
@@ -586,11 +614,18 @@ def train_group(
     group.sum_(reward)
     elapsed = time.monotonic() - begin
     stop_now = group.any(
-      stop.requested or bool(cfg.max_wall_seconds and elapsed >= cfg.max_wall_seconds)
+      stop.requested
+      or bool(group.main and cfg.max_wall_seconds and elapsed >= cfg.max_wall_seconds)
     )
     save_now = stop_now or update == cfg.updates or update % cfg.save_interval == 0
     with group.checked("save recovery metrics and checkpoint"):
       if group.main:
+        global_steps = (
+          previous_steps
+          + (update - first_update + 1) * cfg.rollout_steps * cfg.num_envs
+          if previous_steps is not None
+          else None
+        )
         metrics = {
           "update": update,
           "stage": stage,
@@ -598,6 +633,8 @@ def train_group(
           "ranks": group.world_size,
           "num_envs": cfg.num_envs,
           "elapsed_seconds": elapsed,
+          "training_seconds": previous_seconds + elapsed,
+          "global_env_steps": global_steps,
           "reward_mean": float(reward) / group.world_size,
           "per_pose_class": pose_counts(success, completed, starts.labels),
           **stats,
@@ -624,6 +661,8 @@ def train_group(
                 else {}
               ),
               "update": update,
+              "training_seconds": previous_seconds + elapsed,
+              "global_env_steps": global_steps,
               "goal": cfg.goal,
               "crouch_balance_weight": cfg.crouch_balance_weight,
               "micro_lift_min_height_m": cfg.micro_lift_min_height_m,
