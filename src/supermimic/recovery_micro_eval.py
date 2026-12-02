@@ -84,7 +84,13 @@ class Demonstration:
     micro_variant: str | None = None,
     micro_reference_sha256: str | None = None,
     feedback_params: dict | None = None,
+    floor_params: dict | None = None,
+    floor_reference_sha256: str | None = None,
   ) -> None:
+    if (floor_params is None) != (floor_reference_sha256 is None):
+      raise ValueError(
+        "Floor tracking provenance requires both parameters and a reference digest"
+      )
     phases = np.asarray(self.phases, dtype=np.int32)
     names = np.asarray(["prefix", "micro_lift", "stand"])
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -120,6 +126,16 @@ class Demonstration:
             )
           }
           if feedback_params is not None
+          else {}
+        ),
+        **(
+          {
+            "floor_params_json": json.dumps(
+              floor_params, sort_keys=True, allow_nan=False
+            ),
+            "floor_reference_sha256": floor_reference_sha256,
+          }
+          if floor_params is not None
           else {}
         ),
         source_candidate=str(candidate.source),

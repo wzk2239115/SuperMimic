@@ -33,7 +33,15 @@ def _skeleton_tracks(model, poses, ticks):
   return np.stack(tracks)
 
 
-def render_lift_pair(xml: Path, control: dict, trial: dict, output: Path) -> None:
+def render_lift_pair(
+  xml: Path,
+  control: dict,
+  trial: dict,
+  output: Path,
+  *,
+  labels=("Baseline", "Lift variant"),
+  details=None,
+) -> None:
   model = mujoco.MjModel.from_xml_path(str(xml))
   rows = [control, trial]
   if control["start_index"] != trial["start_index"]:
@@ -112,15 +120,15 @@ def render_lift_pair(xml: Path, control: dict, trial: dict, output: Path) -> Non
   for j, tick in enumerate(ticks):
     frame = Image.new("RGB", (2 * panel, height), "#f8fafc")
     draw = ImageDraw.Draw(frame)
-    for i, (row, name) in enumerate(
-      zip(rows, ("Baseline", "Lift variant"), strict=True)
-    ):
+    for i, (row, name) in enumerate(zip(rows, labels, strict=True)):
       offset = i * panel
       now = min(last[i], tick)
       draw.text((offset + 16, 11), name, font=title, fill="#19283a")
       draw.text(
         (offset + 16, 39),
-        str(row["micro_variant"]).replace("_", " "),
+        details[i]
+        if details is not None
+        else str(row["micro_variant"]).replace("_", " "),
         font=detail,
         fill="#496071",
       )

@@ -26,12 +26,14 @@ from supermimic.recovery_starts import RecoveryStarts
 from supermimic.robot import Q1Robot
 
 
-def disjoint_neighbors(starts, excluded):
+def disjoint_neighbors(starts, excluded, *, expected=4):
   # Row zero is the demonstration reset used to generate the neighborhood.
-  # Only rows 1..4 are evaluated and must be new.
+  # Only the subsequent rows are evaluated and must be new.
   source, *neighbors = pose_keys(starts)
-  if len(neighbors) != 4 or len({source, *neighbors}) != 5:
-    raise ValueError("Expected the source plus four distinct neighboring floor poses")
+  if len(neighbors) != expected or len({source, *neighbors}) != expected + 1:
+    raise ValueError(
+      f"Expected the source plus {expected} distinct neighboring floor poses"
+    )
   for bank in excluded:
     if set(neighbors).intersection(pose_keys(bank)):
       raise ValueError(f"Transfer starts overlap {bank}; use a fresh validation seed")

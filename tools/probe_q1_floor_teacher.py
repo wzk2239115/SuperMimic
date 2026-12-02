@@ -2,7 +2,7 @@
 
 import json
 import multiprocessing
-from collections import deque
+from collections import Counter, deque
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -21,6 +21,11 @@ from supermimic.recovery_deep_teacher import STAND_STEPS
 from supermimic.recovery_fall_eval import strict_floor_standing
 from supermimic.recovery_floor import FloorRecoveryEnv
 from supermimic.recovery_floor_handoff import controllers
+from supermimic.recovery_floor_tracking import (
+  FloorReference,
+  FloorTracker,
+  FloorTrackingParams,
+)
 from supermimic.recovery_lift_feedback import (
   FEEDBACK_VARIANT,
   FeedbackParams,
@@ -164,6 +169,7 @@ def read_prefixes(path, bank_hash, robot_hash, demo_hash, count):
       archive[k] for k in ("actions", "start_indices", "is_nominal")
     )
     ready = archive["longest_ready_steps"]
+    tracked = "floor_params_json" in archive
     if (
       ready.shape != indices.shape
       or ready.dtype.kind not in "iu"
@@ -187,7 +193,9 @@ def read_prefixes(path, bank_hash, robot_hash, demo_hash, count):
         Prefix(
           path,
           row,
-          "target_tracking" if nominal[row] else "search",
+          "floor_tracking"
+          if tracked
+          else ("target_tracking" if nominal[row] else "search"),
           actions[row].astype(np.float32),
           int(ready[row]),
         ),
@@ -228,6 +236,73 @@ def lift_frame_quality(env, sample, bilateral, margin_m, feet_geometry):
   return float(1.0 / (1.0 + deficits.max() + deficits.mean()))
 
 
+class FloorWindow:
+  """Rank simultaneous support measurements while keeping the real dwell gate authoritative."""
+
+  def __init__(self, dwell, margin_m):
+    self.frames = deque(maxlen=dwell)
+    self.dwell = dwell
+    self.margin_m = margin_m
+    self.best = 0.0
+    self.end_step = self.end_state = None
+    self.failed = {}
+
+  def observe(self, step, flags, sample):
+    missing_foot = not bool(flags[:2].all())
+    nonfoot = bool(flags[2] or sample.other_contacts)
+    checks = sample.basin_failures(self.margin_m) | {
+      "missing_foot_constraint": missing_foot,
+      "nonfoot_contact": nonfoot,
+      "insufficient_foot_load": not sample.loaded,
+    }
+    failed = [key for key, value in checks.items() if value]
+    if not failed:
+      quality = 1.0
+    else:
+      # Grade actual distances simultaneously, including both measured foot loads.
+      # A missing hull has finite cost; an actual capture point outside the feet
+      # is penalized according to its distance, in units of a centimeter.
+      loads = sample.foot_load_bw
+      margin = sample.capture_margin_m
+      deficits = np.maximum(
+        0.0,
+        (
+          float(missing_foot),
+          float(nonfoot),
+          (0.08 - min(loads)) / 0.08,
+          (0.60 - sum(loads)) / 0.60,
+          1.0 if margin is None else (self.margin_m - margin) / 0.01,
+          max(0.15 - sample.height_m, sample.height_m - 0.37) / 0.11,
+          (0.60 - sample.torso_up_cos) / 0.40,
+          sample.root_speed_m_s / 0.18 - 1,
+          sample.root_spin_rad_s / 0.40 - 1,
+          sample.joint_speed_rad_s / 0.80 - 1,
+        ),
+      )
+      quality = (
+        float(1 / (1 + deficits.max() + deficits.mean()))
+        if np.isfinite(deficits).all()
+        else 0.0
+      )
+    self.frames.append((quality, failed))
+    mean = sum(x for x, _ in self.frames) / self.dwell
+    if mean > self.best or self.end_step is None:
+      self.best, self.end_step = mean, step
+      self.end_state = (
+        (asdict(sample) | {"contact_flags": flags.tolist()}) if quality > 0.0 else None
+      )
+      self.failed = dict(Counter(k for _, misses in self.frames for k in misses))
+
+  def report(self):
+    return {
+      "best_floor_window_quality": self.best,
+      "best_floor_window_end_step": self.end_step,
+      "best_floor_window_end_state": self.end_state,
+      "best_floor_window_failed_checks": self.failed,
+      "floor_window_steps": self.dwell,
+    }
+
+
 @torch.inference_mode()
 def verify_start(
   cfg: ProbeConfig,
@@ -240,6 +315,9 @@ def verify_start(
   feedback_params: FeedbackParams | None = None,
   lightweight: bool = False,
   score_lift: bool = False,
+  floor_params: FloorTrackingParams | None = None,
+  floor_demo: Path | None = None,
+  score_floor: bool = False,
 ) -> list[dict]:
   torch.set_num_threads(1)
   robot = Q1Robot(cfg.robot_xml)
@@ -263,6 +341,13 @@ def verify_start(
   feedback_reference = (
     FeedbackReference.load(cfg.demo, robot) if feedback_params is not None else None
   )
+  if floor_params is not None and not isinstance(floor_params, FloorTrackingParams):
+    raise ValueError("Expected typed floor tracking parameters")
+  floor_path = floor_demo or cfg.demo
+  floor_ref = (
+    FloorReference.load(floor_path, robot) if floor_params is not None else None
+  )
+  floor_hash = digest(floor_path) if floor_params is not None else None
   rows = []
   sampler = FallSampler(robot)
   if index == 0:
@@ -273,7 +358,13 @@ def verify_start(
       obs, _ = reset_reference(env, meter, cfg.starts, cfg.demo)
     else:
       obs, _ = env.reset(torch.tensor([0]), torch.tensor([index]))
-    floor_measurement(sampler, meter.live.qpos, meter.live.qvel)
+    start_measurement = floor_measurement(sampler, meter.live.qpos, meter.live.qvel)
+    floor_tracker = (
+      FloorTracker(floor_params, floor_ref) if floor_params is not None else None
+    )
+    floor_window = (
+      FloorWindow(cfg.basin_steps, cfg.capture_margin_m) if score_floor else None
+    )
     attempt = factory()
     recording = None if lightweight else Demonstration(env, meter)
     feedback = (
@@ -303,11 +394,19 @@ def verify_start(
         if attempt.steps["floor"] == len(actions):
           attempt.stop_reason = (
             "source_window_prefix_ended_before_live_gate"
-            if index == 0 and prefix.arm == "raw_demo" and mode == "source_window"
+            if floor_tracker is None
+            and index == 0
+            and prefix.arm == "raw_demo"
+            and mode == "source_window"
             else "prefix_exhausted_before_handoff"
           )
           break
-        action, phase = actions[attempt.steps["floor"]][None], 0
+        action = (
+          actions[attempt.steps["floor"]][None]
+          if floor_tracker is None
+          else floor_tracker.action(env, meter)
+        )
+        phase = 0
       elif attempt.phase == "micro" and feedback is not None:
         action, phase = feedback.action(env, meter, previous_support), 1
       elif attempt.phase == "micro" and tracker is not None:
@@ -338,6 +437,8 @@ def verify_start(
       run = run + 1 if standing else 0
       longest = max(longest, run)
       attempt.observe(step, flags, sample)
+      if phase == 0 and floor_window is not None:
+        floor_window.observe(step, flags, sample)
       if save_pose_trace:
         poses.append(meter.live.qpos.copy())
         if attempt.support_handoff == step:
@@ -408,6 +509,20 @@ def verify_start(
       **attempt.report(),
     }
     stem = f"start_{index:03d}_trial_{trial:03d}"
+    if floor_window is not None:
+      row.update(floor_window.report(), floor_start_measurement=start_measurement)
+    if floor_tracker is not None:
+      stem += "_floor_tracking"
+      row.update(
+        arm="floor_tracking",
+        floor_params=asdict(floor_params),
+        floor_reference_sha256=floor_hash,
+        floor_action_budget=len(actions),
+        prefix_length=attempt.steps["floor"],
+        candidate_file=None,
+        candidate_row=None,
+        search_reported_ready_steps=None,
+      )
     if micro_variant is not None:
       stem += f"_{micro_variant}"
       row.update(
@@ -447,9 +562,33 @@ def verify_start(
         )
       row["pose_trace"] = str(pose_path)
     if passed and recording is not None:
+      cfg.trace_dir.mkdir(parents=True, exist_ok=True)
       path = cfg.trace_dir / f"{stem}.npz"
       source, row_id = prefix.source, prefix.row
-      if prefix.arm == "raw_demo":
+      if floor_tracker is not None:
+        # The input Prefix only supplied the time budget. Archive the commands
+        # actually issued under feedback for independent playback.
+        source, row_id = cfg.trace_dir / f"{stem}_prefix.npz", 0
+        executed = np.stack(recording.actions[: attempt.steps["floor"]])
+        with source.open("xb") as stream:
+          np.savez_compressed(
+            stream,
+            actions=executed[None],
+            start_indices=[index],
+            is_nominal=[False],
+            longest_ready_steps=[attempt.longest_basin],
+            floor_params_json=json.dumps(
+              asdict(floor_params), sort_keys=True, allow_nan=False
+            ),
+            floor_reference_sha256=floor_hash,
+            fps=50,
+            asset_sha256=robot.asset_sha256,
+            demo_sha256=digest(cfg.demo),
+            starts_sha256=digest(cfg.starts),
+          )
+        actions = torch.from_numpy(executed)
+        row.update(candidate_file=str(source), candidate_row=row_id)
+      elif prefix.arm == "raw_demo":
         # Export the actual transferred command stream (including any settling
         # tail), so source_candidate in the new demo is directly replayable.
         raw_name = (
@@ -482,6 +621,8 @@ def verify_start(
           if reference is not None or feedback_params is not None
           else None
         ),
+        floor_params=asdict(floor_params) if floor_params is not None else None,
+        floor_reference_sha256=floor_hash,
         feedback_params=asdict(feedback_params)
         if feedback_params is not None
         else None,
