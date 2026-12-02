@@ -32,6 +32,10 @@ def choose_floor_demo(
     return source_demo
   if reference_mode != "nearest":
     raise ValueError(f"Unknown floor reference selection: {reference_mode}")
+  return nearest_floor_demo(starts_path, index, (source_demo, second_demo))
+
+
+def nearest_floor_demo(starts_path: Path, index: int, candidates) -> Path:
   with np.load(starts_path, allow_pickle=False) as bank:
     pose = floor_pose(bank["qpos"][index])
 
@@ -39,4 +43,4 @@ def choose_floor_demo(
     with np.load(path, allow_pickle=False) as demonstration:
       return np.linalg.norm(floor_pose(demonstration["qpos"][0]) - pose)
 
-  return min((source_demo, second_demo), key=distance)
+  return min(candidates, key=distance)

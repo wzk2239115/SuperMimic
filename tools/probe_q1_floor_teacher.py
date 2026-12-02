@@ -318,7 +318,10 @@ def verify_start(
   floor_params: FloorTrackingParams | None = None,
   floor_demo: Path | None = None,
   score_floor: bool = False,
+  floor_seed_path: Path | None = None,
 ) -> list[dict]:
+  if floor_seed_path is not None and (floor_params is None or len(prefixes) != 1):
+    raise ValueError("A floor search seed requires one closed-loop prefix")
   torch.set_num_threads(1)
   robot = Q1Robot(cfg.robot_xml)
   starts = RecoveryStarts.load(cfg.starts, robot, "cpu")
@@ -388,6 +391,7 @@ def verify_start(
     )
     run = longest = 0
     steps = 0
+    seed_targets, seed_actions = [], []
     actions = torch.from_numpy(prefix.actions)
     for step in range(1, env.episode_steps + 1):
       if attempt.phase == "floor":
@@ -430,6 +434,9 @@ def verify_start(
         attempt.stop_reason = "simulation_or_policy_error"
         break
       steps = step
+      if phase == 0 and floor_seed_path is not None:
+        seed_targets.append(current_target(env).numpy().copy())
+        seed_actions.append(action[0].numpy().copy())
       sample = meter.read()
       previous_support = sample
       flags = env.support_contacts[0].numpy()
@@ -508,6 +515,24 @@ def verify_start(
       "failure": None if passed else attempt.stop_reason or attempt.horizon_reason(),
       **attempt.report(),
     }
+    if floor_seed_path is not None:
+      if not seed_actions or row["failure"] == "simulation_or_policy_error":
+        raise ValueError(f"Invalid native floor seed at start {index}")
+      # Preserve the common control budget when this floor phase finished early.
+      remaining = len(prefix.actions) - len(seed_actions)
+      with floor_seed_path.open("xb") as stream:
+        np.savez_compressed(
+          stream,
+          targets=np.pad(np.stack(seed_targets), ((0, remaining), (0, 0)), mode="edge"),
+          actions=np.pad(np.stack(seed_actions), ((0, remaining), (0, 0))),
+          executed_steps=len(seed_actions),
+          start_index=index,
+          starts_sha256=digest(cfg.starts),
+          demo_sha256=digest(cfg.demo),
+          floor_reference_sha256=floor_hash,
+          asset_sha256=robot.asset_sha256,
+          fps=50,
+        )
     stem = f"start_{index:03d}_trial_{trial:03d}"
     if floor_window is not None:
       row.update(floor_window.report(), floor_start_measurement=start_measurement)

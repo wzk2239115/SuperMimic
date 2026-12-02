@@ -87,8 +87,9 @@ def test_causal_floor_actions_and_hard_budget_from_a_settled_face_up_reset(
   kwargs = dict(
     floor_params=FloorTrackingParams(joint_gain=0.21), floor_demo=demo, score_floor=True
   )
+  seed = tmp_path / "native_seed.npz"
   (live,) = probe.verify_start(
-    cfg, 1, "face_up", [prefix], save_pose_trace=True, **kwargs
+    cfg, 1, "face_up", [prefix], save_pose_trace=True, floor_seed_path=seed, **kwargs
   )
   (lite,) = probe.verify_start(cfg, 1, "face_up", [prefix], lightweight=True, **kwargs)
   (archived,) = probe.verify_start(
@@ -100,6 +101,23 @@ def test_causal_floor_actions_and_hard_budget_from_a_settled_face_up_reset(
   assert live["best_floor_window_quality"] == lite["best_floor_window_quality"]
   assert live["best_floor_window_failed_checks"].get("nonfoot_contact", 0) >= 1
   assert live["floor_start_measurement"]["ground_links"]
+  with np.load(seed, allow_pickle=False) as stored:
+    assert stored["executed_steps"].item() == 3 and stored["start_index"].item() == 1
+    assert stored["starts_sha256"].item() == digest(bank)
+    assert stored["floor_reference_sha256"].item() == digest(demo)
+    assert stored["targets"].shape == (3, 22)
+    (seed_replay,) = probe.verify_start(
+      replace(cfg, trace_dir=tmp_path / "from-seed"),
+      1,
+      "face_up",
+      [probe.Prefix(seed, 0, "search", stored["actions"])],
+      save_pose_trace=True,
+    )
+  with (
+    np.load(seed_replay["pose_trace"]) as replay,
+    np.load(live["pose_trace"]) as online,
+  ):
+    np.testing.assert_array_equal(replay["qpos"], online["qpos"])
   with np.load(live["pose_trace"]) as first, np.load(archived["pose_trace"]) as second:
     np.testing.assert_array_equal(first["qpos"][0], second["qpos"][0])
     assert not np.array_equal(first["qpos"][1:], second["qpos"][1:])

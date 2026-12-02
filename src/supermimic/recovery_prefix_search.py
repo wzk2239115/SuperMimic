@@ -32,6 +32,7 @@ class Config:
   knots: int = 5
   seed: int = 8017
   start_indices: tuple[int, ...] = ()
+  native_seed_dir: Path | None = None
 
 
 def prefix_targets(path: Path, robot: Q1Robot, device: str):
@@ -158,7 +159,34 @@ def search(cfg: Config) -> None:
   seed = cfg.seed + row
   generator = torch.Generator(device=device).manual_seed(seed)
   torch.manual_seed(seed)
-  targets, nominal, demo_sha = prefix_targets(cfg.demo, robot, device)
+  seed_metadata = {}
+  if cfg.native_seed_dir is None:
+    targets, nominal, demo_sha = prefix_targets(cfg.demo, robot, device)
+  else:
+    seed_path = cfg.native_seed_dir / f"start-{row}.npz"
+    demo_sha = digest(cfg.demo)
+    with np.load(seed_path, allow_pickle=False) as ref:
+      targets = torch.as_tensor(ref["targets"], dtype=torch.float32, device=device)
+      nominal = torch.as_tensor(ref["actions"], dtype=torch.float32, device=device)
+      if (
+        cfg.settle_steps != 0
+        or ref["fps"].item() != 50
+        or ref["start_index"].item() != row
+        or ref["asset_sha256"].item() != robot.asset_sha256
+        or ref["starts_sha256"].item() != digest(cfg.starts)
+        or ref["demo_sha256"].item() != demo_sha
+        or targets.ndim != 2
+        or targets.shape != nominal.shape
+        or targets.shape[1] != robot.model.nu
+        or not 1 <= ref["executed_steps"].item() <= len(targets)
+        or not torch.isfinite(targets).all()
+        or not torch.isfinite(nominal).all()
+      ):
+        raise ValueError(f"Incompatible native floor replay {seed_path}")
+      seed_metadata = dict(
+        native_seed_sha256=digest(seed_path),
+        floor_reference_sha256=ref["floor_reference_sha256"].item(),
+      )
   n = len(targets) + cfg.settle_steps
   env = BasinRecoveryEnv(
     robot, starts, cfg.population, device, episode_steps=n, stand_steps=10
@@ -181,6 +209,10 @@ def search(cfg: Config) -> None:
       * torch.randn((cfg.population, *mean.shape), generator=generator, device=device)
     ).clamp(-bound, bound)
     knots[0].zero_()
+    if cfg.native_seed_dir is not None:
+      # Half the proposals keep the early roll intact and adjust its release.
+      # The other half can also change the approach from a different floor pose.
+      knots[::2, : cfg.knots // 2].zero_()
     if generation:
       knots[1].copy_(mean)
       knots[2].copy_(torch.from_numpy(top[0].knots).to(device))
@@ -247,6 +279,7 @@ def search(cfg: Config) -> None:
       asset_sha256=robot.asset_sha256,
       fps=50,
       seed=seed,
+      **seed_metadata,
     )
 
 
