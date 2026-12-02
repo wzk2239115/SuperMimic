@@ -75,7 +75,14 @@ class Demonstration:
     self.phases.append(phase)
 
   def save(
-    self, path: Path, candidate: Candidate, cfg: Config, stand_dwell: int
+    self,
+    path: Path,
+    candidate: Candidate,
+    cfg: Config,
+    stand_dwell: int,
+    *,
+    micro_variant: str | None = None,
+    micro_reference_sha256: str | None = None,
   ) -> None:
     phases = np.asarray(self.phases, dtype=np.int32)
     names = np.asarray(["prefix", "micro_lift", "stand"])
@@ -99,6 +106,12 @@ class Demonstration:
         consecutive_standing_steps=stand_dwell,
         sample_alignment="pre_action",
         handoff_mode="live_support" if cfg.auto_handoff else "source_window",
+        **({"micro_variant": micro_variant} if micro_variant is not None else {}),
+        **(
+          {"micro_reference_sha256": micro_reference_sha256}
+          if micro_reference_sha256 is not None
+          else {}
+        ),
         source_candidate=str(candidate.source),
         source_candidate_row=candidate.row,
         source_start_index=candidate.start_index,

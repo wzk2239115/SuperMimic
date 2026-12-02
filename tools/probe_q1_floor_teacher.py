@@ -3,7 +3,7 @@
 import json
 import multiprocessing
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import numpy as np
@@ -20,7 +20,18 @@ from supermimic.recovery_deep_teacher import STAND_STEPS
 from supermimic.recovery_fall_eval import strict_floor_standing
 from supermimic.recovery_floor import FloorRecoveryEnv
 from supermimic.recovery_floor_handoff import controllers
-from supermimic.recovery_micro_eval import Demonstration
+from supermimic.recovery_lift_tracking import (
+  BASELINE,
+  DEEP_ROUTE,
+  VARIANTS,
+  LiftReference,
+  LiftTracker,
+)
+from supermimic.recovery_micro_eval import (
+  Demonstration,
+  current_target,
+  failed_subgates,
+)
 from supermimic.recovery_starts import RecoveryStarts
 from supermimic.recovery_token_actor import load_demonstration
 from supermimic.robot import Q1Robot
@@ -180,7 +191,13 @@ def read_prefixes(path, bank_hash, robot_hash, demo_hash, count):
 
 @torch.inference_mode()
 def verify_start(
-  cfg: ProbeConfig, index: int, kind: str, prefixes: list[Prefix]
+  cfg: ProbeConfig,
+  index: int,
+  kind: str,
+  prefixes: list[Prefix],
+  *,
+  micro_variant: str | None = None,
+  save_pose_trace: bool = False,
 ) -> list[dict]:
   torch.set_num_threads(1)
   robot = Q1Robot(cfg.robot_xml)
@@ -188,6 +205,13 @@ def verify_start(
   env = FloorRecoveryEnv(robot, starts, 1, "cpu", 1800, STAND_STEPS)
   meter = SupportMeter(env)
   factory = controllers(cfg, env, None, meter)
+  if micro_variant is not None and micro_variant not in VARIANTS:
+    raise ValueError(f"Unknown micro controller: {micro_variant}")
+  reference = (
+    LiftReference.load(cfg.demo, robot)
+    if micro_variant not in (None, BASELINE, DEEP_ROUTE)
+    else None
+  )
   rows = []
   sampler = FallSampler(robot)
   if index == 0:
@@ -201,6 +225,16 @@ def verify_start(
     floor_measurement(sampler, meter.live.qpos, meter.live.qvel)
     attempt = factory()
     recording = Demonstration(env, meter)
+    tracker = (
+      LiftTracker(micro_variant, reference, deep_controller=attempt)
+      if micro_variant not in (None, BASELINE)
+      else None
+    )
+    poses = [meter.live.qpos.copy()] if save_pose_trace else []
+    handoff_setpoint = None
+    last_micro = first_contact_loss = first_in_band_failure = peak_supported_micro = (
+      None
+    )
     run = longest = 0
     steps = 0
     actions = torch.from_numpy(prefix.actions)
@@ -214,6 +248,8 @@ def verify_start(
           )
           break
         action, phase = actions[attempt.steps["floor"]][None], 0
+      elif attempt.phase == "micro" and tracker is not None:
+        action, phase = tracker.action(env, obs, attempt.micro), 1
       else:
         action, phase = attempt.action(obs)
       if not torch.isfinite(action).all():
@@ -238,6 +274,36 @@ def verify_start(
       run = run + 1 if standing else 0
       longest = max(longest, run)
       attempt.observe(step, flags, sample)
+      if save_pose_trace:
+        poses.append(meter.live.qpos.copy())
+        if attempt.support_handoff == step:
+          handoff_setpoint = current_target(env).numpy().copy()
+      if phase == 1 and micro_variant is not None:
+        contact = bool(flags[:2].all() and not flags[2] and not sample.other_contacts)
+        if contact and sample.loaded:
+          peak_supported_micro = max(sample.height_m, peak_supported_micro or 0.0)
+        misses = failed_subgates(env, sample, contact, cfg.capture_margin_m)
+        misses["height_band"] = (
+          not env.min_height_m <= sample.height_m <= env.max_height_m
+        )
+        last_micro = {
+          "step": step,
+          "micro_step": attempt.steps["micro"],
+          **asdict(sample),
+          "contact_flags": flags.tolist(),
+          "failed_lift_checks": [k for k, fail in misses.items() if fail],
+          "consecutive_ready_steps": 0
+          if attempt.stop_reason == "micro_lift_lost_bilateral_only_contact"
+          else attempt.lift_run,
+        }
+        if attempt.stop_reason == "micro_lift_lost_bilateral_only_contact":
+          first_contact_loss = last_micro
+        if (
+          not misses["height_band"]
+          and any(misses.values())
+          and first_in_band_failure is None
+        ):
+          first_in_band_failure = last_micro
       if run == STAND_STEPS or attempt.stop_reason:
         break
     passed = (
@@ -259,13 +325,49 @@ def verify_start(
       "failure": None if passed else attempt.stop_reason or attempt.horizon_reason(),
       **attempt.report(),
     }
+    stem = f"start_{index:03d}_trial_{trial:03d}"
+    if micro_variant is not None:
+      stem += f"_{micro_variant}"
+      row.update(
+        micro_variant=micro_variant,
+        peak_supported_micro_height_m=peak_supported_micro,
+        last_micro_measurement=last_micro,
+        first_micro_contact_loss=first_contact_loss,
+        first_in_band_failure=first_in_band_failure,
+      )
+    if save_pose_trace:
+      cfg.trace_dir.mkdir(parents=True, exist_ok=True)
+      pose_path = cfg.trace_dir / f"{stem}_poses.npz"
+      with pose_path.open("xb") as stream:
+        np.savez_compressed(
+          stream,
+          qpos=np.asarray(poses),
+          **(
+            {"handoff_setpoint_rad": handoff_setpoint}
+            if handoff_setpoint is not None
+            else {}
+          ),
+          phase_ids=np.asarray(recording.phases[:steps], dtype=np.int8),
+          fps=50,
+          start_index=index,
+          micro_variant=micro_variant or BASELINE,
+          robot_joint_names=robot.joint_names,
+          root_quat_order="wxyz",
+          asset_sha256=robot.asset_sha256,
+        )
+      row["pose_trace"] = str(pose_path)
     if passed:
-      path = cfg.trace_dir / f"start_{index:03d}_trial_{trial:03d}.npz"
+      path = cfg.trace_dir / f"{stem}.npz"
       source, row_id = prefix.source, prefix.row
       if prefix.arm == "raw_demo":
         # Export the actual transferred command stream (including any settling
         # tail), so source_candidate in the new demo is directly replayable.
-        source, row_id = cfg.trace_dir / f"start_{index:03d}_raw_prefix.npz", 0
+        raw_name = (
+          f"{stem}_raw_prefix.npz"
+          if micro_variant
+          else f"start_{index:03d}_raw_prefix.npz"
+        )
+        source, row_id = cfg.trace_dir / raw_name, 0
         with source.open("xb") as stream:
           np.savez_compressed(
             stream,
@@ -277,7 +379,16 @@ def verify_start(
             starts_sha256=digest(cfg.starts),
           )
       candidate = Candidate(source, row_id, index, None, actions, None)
-      recording.save(path, candidate, cfg, run)
+      recording.save(
+        path,
+        candidate,
+        cfg,
+        run,
+        micro_variant=micro_variant,
+        micro_reference_sha256=digest(cfg.deep_starts)
+        if micro_variant == DEEP_ROUTE
+        else (digest(cfg.demo) if reference is not None else None),
+      )
       row["trace"] = str(path)
     rows.append(row)
   return rows
