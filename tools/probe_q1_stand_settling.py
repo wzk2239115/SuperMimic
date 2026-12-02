@@ -171,7 +171,7 @@ class StandProbe:
     )
 
   def horizon_reason(self):
-    return "episode_limit"
+    return None  # Keep the native evaluation failure at the time limit.
 
 
 def make_factory(archive=None, settle=False):

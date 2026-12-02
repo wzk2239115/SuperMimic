@@ -25,7 +25,9 @@ from supermimic.recovery_floor import (
   FloorRecoveryEnv,
   FloorStartSampler,
   GuidedFloorEnv,
+  SettlingFloorEnv,
   floor_difficulty,
+  settling_sampler,
 )
 from supermimic.recovery_micro_lift import MicroLiftRecoveryEnv
 from supermimic.recovery_ppo import ActorCritic, RolloutBatch, compute_gae, update_ppo
@@ -55,6 +57,8 @@ class TrainCfg:
   """Successful floor-to-standing teacher episode with action and token labels."""
   demonstration_library: Path | None = None
   """Frozen verified Q1 references for multi-clip imitation and posture guidance."""
+  settling_parent: Path | None = None
+  """Warm-start a new floor finetune, retaining the parent as a teacher below lift height."""
   imitation_updates: int = 300
   """Supervised warm-up updates before floor-recovery PPO when a demo is supplied."""
   imitation_batch_size: int = 256
@@ -170,6 +174,11 @@ def support_start_sampler(starts: RecoveryStarts) -> FloorStartSampler:
 def build_pools(
   cfg: TrainCfg, starts: RecoveryStarts
 ) -> dict[str, Tensor | FloorStartSampler]:
+  if cfg.settling_parent:
+    return {
+      "settle_entries": settling_sampler(starts, True),
+      "settle_from_floor": settling_sampler(starts, False),
+    }
   if cfg.goal == "support_handoff":
     return {"support_handoff": support_start_sampler(starts)}
   if cfg.goal == "floor_recovery":
@@ -196,6 +205,8 @@ def build_pools(
 
 
 def stage_for(update: int, cfg: TrainCfg) -> str:
+  if cfg.settling_parent:
+    return "settle_entries" if update <= cfg.reverse_updates else "settle_from_floor"
   if cfg.goal == "support_handoff":
     return "support_handoff"
   if cfg.goal == "floor_recovery":
@@ -327,6 +338,12 @@ def train(cfg: TrainCfg) -> None:
     cfg.crouch_balance_weight and cfg.goal != "crouch"
   ):
     raise ValueError("Nonzero crouch balance weight in [0,1] requires --goal crouch")
+  if cfg.settling_parent and (
+    not cfg.demonstration_library or cfg.init_actor or cfg.imitation_updates
+  ):
+    raise ValueError(
+      "Settling requires the verified reference library and zero imitation warmup"
+    )
   if cfg.demonstration_library and (cfg.goal != "floor_recovery" or cfg.demonstration):
     raise ValueError(
       "A reference library requires floor_recovery and replaces a single demonstration"
@@ -394,7 +411,12 @@ def train_group(
       env = BasinRecoveryEnv(*env_args, randomize=cfg.randomize)
     elif cfg.goal == "floor_recovery":
       floor_type = GuidedFloorEnv if cfg.demonstration_library else FloorRecoveryEnv
-      env = floor_type(*env_args, randomize=cfg.randomize)
+      if cfg.settling_parent:
+        env = SettlingFloorEnv(
+          *env_args, randomize=cfg.randomize and group.rank % 4 != 0
+        )
+      else:
+        env = floor_type(*env_args, randomize=cfg.randomize)
     elif cfg.goal == "crouch":
       env = CrouchRecoveryEnv(
         *env_args, randomize=cfg.randomize, balance_weight=cfg.crouch_balance_weight
@@ -428,6 +450,27 @@ def train_group(
       fixed_action_std=cfg.fixed_action_std,
     ).to(device)
     source_metadata = {}
+    prefix_teacher = None
+    if cfg.settling_parent:
+      initial = checkpoint_on(cfg.settling_parent, robot, device)
+      if (
+        initial.get("goal") != "floor_recovery"
+        or initial["demonstration_sha256"] != demonstration.sha256
+        or initial["hidden"] != cfg.hidden
+      ):
+        raise ValueError(
+          "Expected a compatible floor checkpoint from this verified library"
+        )
+      prefix_teacher = policy_from_checkpoint(initial, env, device).requires_grad_(
+        False
+      )
+      if not cfg.resume:
+        model.load_state_dict(initial["model"])
+      with cfg.settling_parent.open("rb") as f:
+        source_metadata["settling_parent_sha256"] = hashlib.file_digest(
+          f, "sha256"
+        ).hexdigest()
+      source_metadata["settling_parent_update"] = initial["update"]
     if cfg.goal == "support_handoff" and demonstration:
       source_metadata["demonstration_sha256"] = demonstration.sha256
     if cfg.init_actor:
@@ -471,6 +514,10 @@ def train_group(
     previous_steps = 0
     if cfg.resume:
       payload = checkpoint_on(cfg.resume, robot, device)
+      if payload.get("settling_parent_sha256") != source_metadata.get(
+        "settling_parent_sha256"
+      ):
+        raise ValueError("Resume requires the same settling parent and objective")
       if cfg.goal != payload.get("goal", "stand"):
         raise ValueError("Resume requires the original recovery goal")
       if starts_digest != payload["starts_sha256"]:
@@ -544,9 +591,28 @@ def train_group(
           demonstration.actions[indices],
           torch.zeros_like(indices),
         )
-      return model.fit_demonstration_loss(
+      imitation = model.fit_demonstration_loss(
         *demonstration.sample(cfg.imitation_batch_size)
       )
+      if prefix_teacher is not None:
+        # The archived policy is a proprioceptive teacher for the already learned floor phase.
+        flat = batch.observations.flatten(0, 1)
+        idx = torch.randint(len(flat), (cfg.imitation_batch_size,), device=device)
+        obs = flat[idx]
+        below_lift = (
+          batch.privileged.flatten(0, 1)[idx, env.actor_obs_dim]
+          < 0.32 / env.nominal_height
+        )
+        with torch.no_grad():
+          target_token = prefix_teacher.token_ids(obs)
+          target = prefix_teacher.deterministic(obs).tanh()
+        logits, means = model.actor(obs)
+        command = model._select(means, target_token).tanh()
+        error = (command - target).square().mean(
+          -1
+        ) + torch.nn.functional.cross_entropy(logits, target_token, reduction="none")
+        imitation += (error * below_lift).sum() / below_lift.sum().clamp_min(1)
+      return imitation
 
     auxiliary_loss = sample_imitation_loss
     if not cfg.resume and cfg.goal != "support_handoff":

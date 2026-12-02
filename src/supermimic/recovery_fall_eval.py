@@ -223,7 +223,9 @@ def evaluate_rows(
     if controller is not None:
       row.update(controller.report())
       if not passed and not numeric_failure:
-        row["failure"] = controller.stop_reason or controller.horizon_reason()
+        row["failure"] = (
+          controller.stop_reason or controller.horizon_reason() or failure
+        )
     if cfg.trace_dir is not None and (passed or index in examples):
       path = cfg.trace_dir / f"fall_{index:04d}.npz"
       with path.open("xb") as stream:

@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
@@ -135,7 +136,7 @@ def training_command(args, run, output, seconds, resume):
     "--minibatches",
     4,
     "--save-interval",
-    32,
+    96 if args.settle_run else 32,
     "--updates",
     100000000,
     "--max-wall-seconds",
@@ -145,14 +146,29 @@ def training_command(args, run, output, seconds, resume):
     "--seed",
     args.seed,
   ]
+  if args.settle_run:
+    cmd += [
+      "--settling-parent",
+      args.parent,
+      "--learning-rate",
+      0.00008,
+      "--fixed-action-std",
+      0.12,
+    ]
   if resume:
     cmd += ["--resume", resume]
   return list(map(str, cmd))
 
 
 @contextmanager
-def child(cmd, lock_fd):
-  process = subprocess.Popen(cmd, start_new_session=True, pass_fds=(lock_fd,))
+def child(cmd, lock_fd, *, stdout=None):
+  process = subprocess.Popen(
+    cmd,
+    start_new_session=True,
+    pass_fds=(lock_fd,),
+    stdout=stdout,
+    stderr=subprocess.STDOUT if stdout else None,
+  )
   try:
     yield process
   finally:
@@ -215,7 +231,9 @@ def run_training(args, run, resume, remaining, lock_fd):
         continue
       observed = path
       seconds = checkpoint_seconds(path)
-      if previous is not None and seconds - last_scored < 3600:
+      if previous is not None and seconds - last_scored < (
+        900 if args.settle_run else 3600
+      ):
         continue
       step = checkpoint_number(path)
       report = reports / f"step_{step}.json"
@@ -231,11 +249,17 @@ def run_training(args, run, resume, remaining, lock_fd):
   return result
 
 
-def evaluate(run, path, split, report, workers, lock_fd):
+def evaluate(
+  run, path, split, report, workers, lock_fd, *, settle=False, train_bank=None
+):
   # Test traces carry absolute paths in the JSON. Keep them at a stable location even on retry.
   attempt = Path(tempfile.mkdtemp(prefix=f"{split}-eval-", dir=run))
   partial = attempt / "result.json"
   cmd = eval_command(run, path, split, partial, workers)
+  if settle:
+    cmd[cmd.index("supermimic.recovery_fall_eval")] = "eval_q1_settling_candidate"
+  if train_bank is not None:
+    cmd[cmd.index("--train-starts") + 1] = str(train_bank)
   if split == "test":
     assert cmd[-2] == "--trace-dir"
     cmd[-1] = str(attempt / "traces")
@@ -243,6 +267,79 @@ def evaluate(run, path, split, report, workers, lock_fd):
     if job.wait():
       raise subprocess.CalledProcessError(job.returncode, cmd)
   os.replace(partial, report)
+
+
+def settling_score(report):
+  rows = report["episodes"]
+  # A strict tick and a 99-tick hold provide distinct evidence before the first pass.
+  return (
+    min(r["success_rate"] for r in report["per_pose_class"].values()),
+    report["stand_passed"],
+    sum(row["longest_strict_stand_steps"] for row in rows),
+    sum(row["first_supported_lift_step"] is not None for row in rows),
+    sum(row["first_bilateral_support_step"] is not None for row in rows),
+  )
+
+
+def select_settling(run, args, best, lock_fd):
+  directory = run / "controller-validation"
+  directory.mkdir(exist_ok=True)
+  options = [(best, False, run / "train.npz")]
+  for name, path, settle, bank in (
+    ("tuned-settle", Path(best["checkpoint"]), True, run / "train.npz"),
+    ("parent", args.parent, False, args.settle_run / "train.npz"),
+    ("parent-settle", args.parent, True, args.settle_run / "train.npz"),
+  ):
+    report = directory / f"{name}.json"
+    if not report.exists():
+      evaluate(
+        run,
+        path,
+        "validation",
+        report,
+        args.workers,
+        lock_fd,
+        settle=settle,
+        train_bank=bank,
+      )
+    options.append((json.loads(report.read_text()), settle, bank))
+  winner = max(
+    options,
+    key=lambda opt: (
+      settling_score(opt[0]),
+      not opt[1],
+      Path(opt[0]["checkpoint"]) == args.parent,
+    ),
+  )
+  chosen, settle, bank = winner
+  save_json(
+    run / "selected-controller.json",
+    {
+      "checkpoint": chosen["checkpoint"],
+      "controller": "policy_then_settle" if settle else "policy",
+      "validation_passed": chosen["stand_passed"],
+      "validation_starts": chosen["evaluated_starts"],
+      "train_bank": str(bank),
+    },
+  )
+  return winner
+
+
+def render_final(run, lock_fd):
+  if any(run.glob("stand-inspection-*/inspection.json")):
+    return
+  with child(
+    [
+      sys.executable,
+      "-u",
+      str(ROOT / "tools/inspect_q1_stand.py"),
+      "--run-dir",
+      str(run),
+    ],
+    lock_fd,
+  ) as preview:
+    if preview.wait():
+      print(f"GIF 生成失败，完整独立评估已保存到 {run / 'test.json'}", flush=True)
 
 
 def execute(args, run, lock_fd):
@@ -253,7 +350,11 @@ def execute(args, run, lock_fd):
   load_library(args.library, robot, "cpu")
   references = [p for p, _ in library_references(args.library)]
   recipe = {
-    **vars(args),
+    **{
+      k: (str(v) if isinstance(v, Path) else v)
+      for k, v in vars(args).items()
+      if v is not None
+    },
     "library": str(args.library),
     "run_dir": str(run),
     "library_sha256": hashlib.sha256(args.library.read_bytes()).hexdigest(),
@@ -268,6 +369,8 @@ def execute(args, run, lock_fd):
   save_json(recipe_path, recipe)
   final = run / "test.json"
   if final.exists():
+    if args.settle_run:
+      render_final(run, lock_fd)
     print(f"训练及独立测试已完成，报告 {final}", flush=True)
     return
   if args.device == "cuda":
@@ -276,13 +379,70 @@ def execute(args, run, lock_fd):
     if torch.cuda.device_count() < 8 or not torch.distributed.is_nccl_available():
       raise RuntimeError("Eight visible CUDA GPUs and NCCL are required")
   print(f"本次训练目录 {run}，成功示范 {len(references)} 条。", flush=True)
-  prepare(run, args, references)
+  preparation_start = time.monotonic()
+  training_budget = args.hours * 3600
+  if args.settle_run:
+    from prepare_q1_settling import prepare_settling
+
+    from supermimic.recovery_deep_distill import digest
+
+    previous = json.loads((args.settle_run / "test.json").read_text())
+    if (
+      digest(args.parent) != previous["checkpoint_sha256"]
+      or digest(args.settle_run / "train.npz") != previous["training_sha256"]
+    ):
+      raise ValueError("Original checkpoint or training bank changed")
+    # Run the requested previous probe automatically. Its outputs are descriptive and
+    # never enter the new training bank or validation selection.
+    probe_output = run / "parent-probe.log"
+    if not (run / "parent-probe-complete.json").exists():
+      with probe_output.open("a") as log:
+        print(f"自动 CPU 复验，日志 {probe_output}", flush=True)
+        with child(
+          [
+            sys.executable,
+            "-u",
+            str(ROOT / "tools/probe_q1_stand_settling.py"),
+            "--run-dir",
+            str(args.settle_run),
+          ],
+          lock_fd,
+          stdout=log,
+        ) as probe:
+          rc = probe.wait()
+        if rc:
+          print(f"旧回放诊断退出 {rc}，继续使用已校验的训练数据。", flush=True)
+        save_json(run / "parent-probe-complete.json", {"return_code": rc})
+    prepare_settling(run, args)
+    if args.device == "cuda":
+      # Persist the active-time allocation so that relaunching after an interruption
+      # cannot reset the eight-hour budget. CPU smoke runs use short learner budgets.
+      timing = run / "budget.json"
+      if not timing.exists():
+        prep = time.monotonic() - preparation_start
+        reserve = min(900.0, training_budget * 0.10)
+        save_json(
+          timing,
+          {
+            "requested_seconds": training_budget,
+            "preparation_seconds": prep,
+            "reserved_for_evaluation_seconds": reserve,
+            "learner_seconds": max(1, training_budget - prep - reserve),
+          },
+        )
+      training_budget = json.loads(timing.read_text())["learner_seconds"]
+      print(
+        f"八卡训练预算 {training_budget / 3600:.2f} 小时，其余时间用于准备与验收。",
+        flush=True,
+      )
+  else:
+    prepare(run, args, references)
   reports = run / "validation"
   reports.mkdir(exist_ok=True)
   for attempt in range(2):
     path = latest(run.glob("attempt-*/learner/recovery_*.pt"))
     seconds = checkpoint_seconds(path)
-    remaining = args.hours * 3600 - seconds
+    remaining = training_budget - seconds
     if remaining <= 0:
       break
     print(f"开始训练，剩余约 {remaining / 3600:.3f} 小时，恢复点 {path}。", flush=True)
@@ -293,7 +453,7 @@ def execute(args, run, lock_fd):
       if attempt:
         raise
       print("训练子进程退出，尝试从最近保存的模型恢复一次。", flush=True)
-  if path is None or checkpoint_seconds(path) < args.hours * 3600:
+  if path is None or checkpoint_seconds(path) < training_budget:
     raise RuntimeError(
       "Training stopped early; rerun with the same run directory to resume"
     )
@@ -302,16 +462,41 @@ def execute(args, run, lock_fd):
     evaluate(run, path, "validation", report, args.workers, lock_fd)
   best = max(
     (json.loads(r.read_text()) for r in reports.glob("step_*.json")),
-    key=rank_validation,
+    key=settling_score if args.settle_run else rank_validation,
   )
-  print(f"独立测试使用验证集选出的第 {best['update']} 轮模型。", flush=True)
-  evaluate(run, Path(best["checkpoint"]), "test", final, args.workers, lock_fd)
+  settle = False
+  train_bank = run / "train.npz"
+  if args.settle_run:
+    # Compare the best finetune with its source and a fixed post-lift controller.
+    best, settle, train_bank = select_settling(run, args, best, lock_fd)
+  print(
+    f"独立测试使用验证集选出的第 {best['update']} 轮模型，收稳接管 {settle}。",
+    flush=True,
+  )
+  evaluate(
+    run,
+    Path(best["checkpoint"]),
+    "test",
+    final,
+    args.workers,
+    lock_fd,
+    settle=settle,
+    train_bank=train_bank,
+  )
   print(f"训练及独立测试已完成，报告 {final}", flush=True)
+  if args.settle_run:
+    render_final(run, lock_fd)
 
 
 def main():
   parser = argparse.ArgumentParser(description=__doc__)
-  parser.add_argument("--library", type=Path, required=True)
+  source = parser.add_mutually_exclusive_group(required=True)
+  source.add_argument("--library", type=Path)
+  source.add_argument(
+    "--settle-run",
+    type=Path,
+    help="Finetune the selected policy from a completed overnight run",
+  )
   parser.add_argument(
     "--run-dir", type=Path, required=True, help="Reuse this directory to resume"
   )
@@ -352,6 +537,15 @@ def main():
     parser.error("Invalid time, counts, episode length or seed")
   if args.device == "cuda" and args.num_envs % 8:
     parser.error("Total environment count must be divisible by eight")
+  if args.settle_run:
+    args.settle_run = args.settle_run.resolve()
+    parent_recipe = json.loads((args.settle_run / "recipe.json").read_text())
+    args.library = Path(parent_recipe["library"])
+    previous = json.loads((args.settle_run / "test.json").read_text())
+    args.parent = Path(previous["checkpoint"]).resolve()
+    args.imitation_updates = 0
+    if args.seed == 482170:
+      args.seed = 973480
   args.library = args.library.resolve()
   run = args.run_dir.resolve()
   run.mkdir(parents=True, exist_ok=True)

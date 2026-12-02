@@ -83,3 +83,26 @@ def test_posture_distance_ignores_heading_and_position_but_separates_back_and_be
   a, b, opposite = posture_features(states)
   torch.testing.assert_close(a, b)
   assert (a - opposite).square().sum() > 3.9
+
+
+def test_settling_sampling_keeps_complete_falls_and_stages_even_with_sparse_entries():
+  from supermimic.recovery_floor import settling_sampler
+
+  names = (
+    "face_up",
+    "folded",
+    "settle_face_up",
+    "settle_folded",
+    "demo_stand",
+    "demo_prefix",
+  )
+  ids = torch.repeat_interleave(torch.arange(6), torch.tensor([2, 4, 1, 3, 5, 10]))
+  starts = RecoveryStarts(torch.zeros(len(ids), 57), names, ids)
+  for focus, expected in [
+    (True, [0.15, 0.15, 0.30, 0.30, 0.10, 0.0]),
+    (False, [0.275, 0.275, 0.175, 0.175, 0.10, 0.0]),
+  ]:
+    cdf = settling_sampler(starts, focus).cumulative
+    mass = torch.diff(cdf, prepend=torch.zeros(1))
+    for i, total in enumerate(expected):
+      torch.testing.assert_close(mass[ids == i].sum(), torch.tensor(total))

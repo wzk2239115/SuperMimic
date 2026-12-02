@@ -150,3 +150,56 @@ class GuidedFloorEnv(FloorRecoveryEnv):
     obs, critic, reward, success, timeout = super().step(action)
     reward += 1.5 * (self.reference_potential(self.simulator.qpos) - before)
     return obs, critic, reward, success, timeout
+
+
+def settling_sampler(starts: RecoveryStarts, focus: bool) -> FloorStartSampler:
+  """Balance real post-lift entry states with complete floor episodes."""
+  floor = [name for name in FLOOR_CLASSES if name in starts.labels]
+  entries = [
+    f"settle_{name}" for name in FLOOR_CLASSES if f"settle_{name}" in starts.labels
+  ]
+  if not floor or "demo_stand" not in starts.labels:
+    raise ValueError(
+      "Settling training requires floor starts and successful standing frames"
+    )
+  entry_share = (0.60 if focus else 0.35) if entries else 0.0
+  weights = starts.states.new_zeros(len(starts.states))
+  for labels, share in [
+    (floor, 0.9 - entry_share),
+    (entries, entry_share),
+    (["demo_stand"], 0.10),
+  ]:
+    for label in labels:
+      ids = starts.pool((label,))
+      weights[ids] = share / (len(labels) * len(ids))
+  cumulative = weights.cumsum(0)
+  return FloorStartSampler(cumulative / cumulative[-1])
+
+
+class SettlingFloorEnv(GuidedFloorEnv):
+  """Shape the last part of recovery against the existing strict stand thresholds."""
+
+  @torch.no_grad()
+  def step(self, action):
+    obs, critic, reward, success, timeout = super().step(action)
+    state = self.simulator.state()
+    h, up, _ = _crouch_features(self, state)
+    elevated = ((h - 0.30) / 0.09).clamp(0, 1)
+    # Positive credit vanishes when the pelvis is low or a non-foot link bears weight.
+    feet = self.support_contacts[:, :2].all(-1) & ~self.support_contacts[:, 2]
+    left_right = (self.foot_load_bw.amin(-1) / 0.08).clamp(0, 1)
+    total = (self.foot_load_bw.sum(-1) / 0.60).clamp(0, 1)
+    upright = ((up - 0.78) / 0.16).clamp(0, 1)
+    speeds = torch.stack(
+      (
+        state[:, 29:32].norm(dim=-1) / 0.18,
+        state[:, 32:35].norm(dim=-1) / 0.40,
+        state[:, 35:57].abs().amax(-1) / 0.8,
+      ),
+      dim=-1,
+    )
+    quiet = 1 / (1 + speeds.square())
+    quality = 0.35 * quiet.mean(-1) + 0.35 * quiet.amin(-1) + 0.30 * upright
+    reward += 0.09 * elevated * feet * left_right * total * quality
+    reward += 0.06 * (self.stand_count / self.stand_steps) + 15.0 * success
+    return obs, critic, reward, success, timeout
