@@ -2,6 +2,7 @@
 
 import json
 import multiprocessing
+from collections import deque
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -20,6 +21,12 @@ from supermimic.recovery_deep_teacher import STAND_STEPS
 from supermimic.recovery_fall_eval import strict_floor_standing
 from supermimic.recovery_floor import FloorRecoveryEnv
 from supermimic.recovery_floor_handoff import controllers
+from supermimic.recovery_lift_feedback import (
+  FEEDBACK_VARIANT,
+  FeedbackParams,
+  FeedbackReference,
+  FeedbackTracker,
+)
 from supermimic.recovery_lift_tracking import (
   BASELINE,
   DEEP_ROUTE,
@@ -189,6 +196,38 @@ def read_prefixes(path, bank_hash, robot_hash, demo_hash, count):
     ]
 
 
+def lift_frame_quality(env, sample, bilateral, margin_m, feet_geometry):
+  """Dense surrogate for ranking only. A frame with lost foot support earns zero."""
+  if not bilateral or not sample.loaded or sample.capture_margin_m is None:
+    return 0.0
+  forward, lateral, width, _ = (float(x.item()) for x in feet_geometry)
+  width_limit = min(0.045, 0.4 * width)
+  low, high = env.min_height_m, env.max_height_m
+  # Each term is zero within its own strict gate. Height has no standalone
+  # reward: an overshoot is penalized just as an undershoot is.
+  deficits = np.maximum(
+    0.0,
+    (
+      max(low - sample.height_m, sample.height_m - high) / (0.5 * (high - low)),
+      (0.88 - sample.torso_up_cos) / (1.0 - 0.88),
+      sample.root_speed_m_s / 0.14 - 1,
+      sample.root_spin_rad_s / 0.35 - 1,
+      sample.joint_speed_rad_s / 0.80 - 1,
+      abs(forward) / 0.065 - 1,
+      (abs(lateral) - width_limit) / 0.045,
+      (0.06 - width) / 0.06,
+      (margin_m - sample.capture_margin_m) / max(0.005, margin_m),
+      (0.10 - float(env.foot_load_bw[0].min())) / 0.10,
+      (0.65 - float(env.foot_load_bw[0].sum())) / 0.65,
+    ),
+  )
+  if not np.isfinite(deficits).all():
+    return 0.0
+  # The worst subgate dominates; other subgates break ties between frames
+  # with similar bottlenecks. Removing all deficits gives one.
+  return float(1.0 / (1.0 + deficits.max() + deficits.mean()))
+
+
 @torch.inference_mode()
 def verify_start(
   cfg: ProbeConfig,
@@ -198,6 +237,9 @@ def verify_start(
   *,
   micro_variant: str | None = None,
   save_pose_trace: bool = False,
+  feedback_params: FeedbackParams | None = None,
+  lightweight: bool = False,
+  score_lift: bool = False,
 ) -> list[dict]:
   torch.set_num_threads(1)
   robot = Q1Robot(cfg.robot_xml)
@@ -205,12 +247,21 @@ def verify_start(
   env = FloorRecoveryEnv(robot, starts, 1, "cpu", 1800, STAND_STEPS)
   meter = SupportMeter(env)
   factory = controllers(cfg, env, None, meter)
-  if micro_variant is not None and micro_variant not in VARIANTS:
+  if lightweight and save_pose_trace:
+    raise ValueError("Lightweight replay does not write pose traces")
+  if (micro_variant == FEEDBACK_VARIANT) != (feedback_params is not None) or (
+    feedback_params is not None and not isinstance(feedback_params, FeedbackParams)
+  ):
+    raise ValueError("Feedback parameters must accompany the feedback controller")
+  if micro_variant is not None and micro_variant not in (*VARIANTS, FEEDBACK_VARIANT):
     raise ValueError(f"Unknown micro controller: {micro_variant}")
   reference = (
     LiftReference.load(cfg.demo, robot)
-    if micro_variant not in (None, BASELINE, DEEP_ROUTE)
+    if micro_variant not in (None, BASELINE, DEEP_ROUTE, FEEDBACK_VARIANT)
     else None
+  )
+  feedback_reference = (
+    FeedbackReference.load(cfg.demo, robot) if feedback_params is not None else None
   )
   rows = []
   sampler = FallSampler(robot)
@@ -224,10 +275,19 @@ def verify_start(
       obs, _ = env.reset(torch.tensor([0]), torch.tensor([index]))
     floor_measurement(sampler, meter.live.qpos, meter.live.qvel)
     attempt = factory()
-    recording = Demonstration(env, meter)
+    recording = None if lightweight else Demonstration(env, meter)
+    feedback = (
+      FeedbackTracker(feedback_params, feedback_reference)
+      if feedback_reference is not None
+      else None
+    )
+    previous_support = None
+    quality_window = deque(maxlen=attempt.micro_dwell)
+    best_quality = 0.0
+    first_loss_side = None
     tracker = (
       LiftTracker(micro_variant, reference, deep_controller=attempt)
-      if micro_variant not in (None, BASELINE)
+      if micro_variant not in (None, BASELINE, FEEDBACK_VARIANT)
       else None
     )
     poses = [meter.live.qpos.copy()] if save_pose_trace else []
@@ -248,6 +308,8 @@ def verify_start(
           )
           break
         action, phase = actions[attempt.steps["floor"]][None], 0
+      elif attempt.phase == "micro" and feedback is not None:
+        action, phase = feedback.action(env, meter, previous_support), 1
       elif attempt.phase == "micro" and tracker is not None:
         action, phase = tracker.action(env, obs, attempt.micro), 1
       else:
@@ -255,7 +317,8 @@ def verify_start(
       if not torch.isfinite(action).all():
         attempt.stop_reason = "simulation_or_policy_error"
         break
-      recording.record(phase, obs, action)
+      if recording is not None:
+        recording.record(phase, obs, action)
       previous = meter.live.time
       try:
         obs, _, _, _, _ = env.step(action)
@@ -269,6 +332,7 @@ def verify_start(
         break
       steps = step
       sample = meter.read()
+      previous_support = sample
       flags = env.support_contacts[0].numpy()
       standing = strict_floor_standing(env, meter, sample)
       run = run + 1 if standing else 0
@@ -278,11 +342,21 @@ def verify_start(
         poses.append(meter.live.qpos.copy())
         if attempt.support_handoff == step:
           handoff_setpoint = current_target(env).numpy().copy()
-      if phase == 1 and micro_variant is not None:
+      if phase == 1 and (micro_variant is not None or score_lift):
         contact = bool(flags[:2].all() and not flags[2] and not sample.other_contacts)
         if contact and sample.loaded:
           peak_supported_micro = max(sample.height_m, peak_supported_micro or 0.0)
-        misses = failed_subgates(env, sample, contact, cfg.capture_margin_m)
+        geometry = env._balance_metrics(env.simulator.state()) if score_lift else None
+        misses = failed_subgates(
+          env, sample, contact, cfg.capture_margin_m, geometry=geometry
+        )
+        if score_lift:
+          quality_window.append(
+            lift_frame_quality(env, sample, contact, cfg.capture_margin_m, geometry)
+          )
+          # A four-frame peak may contribute at most 4/dwell. Count only
+          # physically adjacent micro steps from this continuous rollout.
+          best_quality = max(best_quality, sum(quality_window) / attempt.micro_dwell)
         misses["height_band"] = (
           not env.min_height_m <= sample.height_m <= env.max_height_m
         )
@@ -298,6 +372,14 @@ def verify_start(
         }
         if attempt.stop_reason == "micro_lift_lost_bilateral_only_contact":
           first_contact_loss = last_micro
+          lost = [
+            side
+            for i, side in enumerate(("left", "right"))
+            if not flags[i] or sample.foot_load_bw[i] <= 0.0
+          ]
+          first_loss_side = (
+            "both" if len(lost) == 2 else next(iter(lost), "nonfoot_only")
+          )
         if (
           not misses["height_band"]
           and any(misses.values())
@@ -335,6 +417,14 @@ def verify_start(
         first_micro_contact_loss=first_contact_loss,
         first_in_band_failure=first_in_band_failure,
       )
+    if score_lift:
+      row.update(
+        best_lift_window_quality=best_quality,
+        lift_window_steps=attempt.micro_dwell,
+        first_micro_contact_loss_side=first_loss_side,
+      )
+    if feedback_params is not None:
+      row["feedback_params"] = asdict(feedback_params)
     if save_pose_trace:
       cfg.trace_dir.mkdir(parents=True, exist_ok=True)
       pose_path = cfg.trace_dir / f"{stem}_poses.npz"
@@ -356,7 +446,7 @@ def verify_start(
           asset_sha256=robot.asset_sha256,
         )
       row["pose_trace"] = str(pose_path)
-    if passed:
+    if passed and recording is not None:
       path = cfg.trace_dir / f"{stem}.npz"
       source, row_id = prefix.source, prefix.row
       if prefix.arm == "raw_demo":
@@ -387,7 +477,14 @@ def verify_start(
         micro_variant=micro_variant,
         micro_reference_sha256=digest(cfg.deep_starts)
         if micro_variant == DEEP_ROUTE
-        else (digest(cfg.demo) if reference is not None else None),
+        else (
+          digest(cfg.demo)
+          if reference is not None or feedback_params is not None
+          else None
+        ),
+        feedback_params=asdict(feedback_params)
+        if feedback_params is not None
+        else None,
       )
       row["trace"] = str(path)
     rows.append(row)

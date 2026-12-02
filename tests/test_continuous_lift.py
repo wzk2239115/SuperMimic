@@ -66,10 +66,42 @@ def test_tracking_branches_only_after_ten_shared_frames_and_saves_aligned_failur
   )
   rows = [
     probe.verify_start(
-      cfg, 1, "low_support", [prefix], micro_variant=v, save_pose_trace=True
+      cfg,
+      1,
+      "low_support",
+      [prefix],
+      micro_variant=v,
+      save_pose_trace=True,
+      score_lift=True,
     )[0]
     for v in ("original_micro", "track_absolute")
   ]
+  # Suppressing recorded observations/poses for the optimizer must leave the
+  # gate, window score and numerical outcome unchanged in a repeated rollout.
+  from dataclasses import replace
+
+  search_cfg = replace(cfg, trace_dir=tmp_path / "lightweight")
+  (search_row,) = probe.verify_start(
+    search_cfg,
+    1,
+    "low_support",
+    [prefix],
+    micro_variant="track_absolute",
+    lightweight=True,
+    score_lift=True,
+  )
+  assert not search_cfg.trace_dir.exists()
+  assert "pose_trace" not in search_row and "trace" not in search_row
+  for key in (
+    "first_support_handoff_step",
+    "first_micro_lift_step",
+    "failure",
+    "last_micro_measurement",
+    "best_lift_window_quality",
+    "longest_micro_lift_steps",
+    "stand_passed",
+  ):
+    assert search_row[key] == rows[1][key]
   traces = []
   for row in rows:
     assert not row["stand_passed"]
@@ -77,6 +109,8 @@ def test_tracking_branches_only_after_ten_shared_frames_and_saves_aligned_failur
     assert row["last_micro_measurement"]["step"] == row["evaluated_steps"]
     assert len(row["last_micro_measurement"]["contact_flags"]) == 3
     assert row["peak_supported_micro_height_m"] > 0.28
+    assert row["lift_window_steps"] == 15
+    assert 0 < row["best_lift_window_quality"] <= 4 / 15
     with np.load(row["pose_trace"]) as record:
       assert len(record["qpos"]) == row["evaluated_steps"] + 1
       assert record["phase_ids"].tolist() == [0] * 10 + [1] * (

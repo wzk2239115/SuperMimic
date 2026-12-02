@@ -83,6 +83,7 @@ class Demonstration:
     *,
     micro_variant: str | None = None,
     micro_reference_sha256: str | None = None,
+    feedback_params: dict | None = None,
   ) -> None:
     phases = np.asarray(self.phases, dtype=np.int32)
     names = np.asarray(["prefix", "micro_lift", "stand"])
@@ -110,6 +111,15 @@ class Demonstration:
         **(
           {"micro_reference_sha256": micro_reference_sha256}
           if micro_reference_sha256 is not None
+          else {}
+        ),
+        **(
+          {
+            "feedback_params_json": json.dumps(
+              feedback_params, sort_keys=True, allow_nan=False
+            )
+          }
+          if feedback_params is not None
           else {}
         ),
         source_candidate=str(candidate.source),
@@ -187,10 +197,14 @@ def failed_subgates(
   sample: Support,
   supported: bool,
   capture_margin_m: float,
+  *,
+  geometry=None,
 ) -> dict[str, int]:
   state = env.simulator.state()
   _, upright, _ = _crouch_features(env, state)
-  forward, lateral, width, _ = env._balance_metrics(state)
+  forward, lateral, width, _ = (
+    env._balance_metrics(state) if geometry is None else geometry
+  )
   loads = env.foot_load_bw[0]
   return {
     "bilateral_only_contact": int(not supported),
