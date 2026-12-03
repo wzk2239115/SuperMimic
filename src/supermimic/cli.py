@@ -7,6 +7,7 @@ from importlib import import_module
 from supermimic import __version__
 
 COMMANDS = {
+  "terrain": ("terrain_run", "main", "Train a Q1 terrain task and test unseen mixed routes"),
   "train": ("train", "main", "Train directly with explicit CLI options"),
   "recovery-train": ("recovery_train", "main", "Train an independent Q1 get-up policy"),
   "recovery-distill": (

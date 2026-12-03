@@ -247,6 +247,24 @@ uv build
 其他导入、评测和参数入口见 `uv run --no-sync supermimic --help`。
 代码采用 [MIT License](LICENSE)，依赖与来源见 [THIRD_PARTY.md](THIRD_PARTY.md)。
 
+## Q1 一句话地形训练（A6000 × 8）
+
+在已有 `.venv-a6000` 的服务器仓库中，用一句话选择任务。启动器会创建独立工作树、后台运行，并打印日志路径。
+
+```bash
+git fetch origin codex/q1-terrain && git show FETCH_HEAD:tools/start_q1_terrain.sh | bash -s -- FETCH_HEAD 'Q1 上下楼梯，跑上和跑下草坡，最后用没见过的混合路线验收。'
+```
+
+同一版本、句子和参数对应同一输出目录。再次执行可以从最近一次保存的模型和优化器继续，仿真环境从新的回合开始。默认训练预算为 8 小时，每张卡运行 256 个 Q1 仿真实例，八卡同步更新同一个 PPO 策略。训练每 200 次更新更换单项路线，每 50 次更新保存一次策略。运行目录中的 `recipe.json` 记录本次指令、任务定义和验收标准。
+
+目前支持上楼梯、下楼梯、跑上草坡和跑下草坡，可用中文组合选择。默认使用本地语法解析。自由措辞可在命令末尾加 `--llm`，并配置 `Q1_TASK_LLM_URL`（完整的 chat-completions 服务地址）、`Q1_TASK_LLM_MODEL` 及服务需要的 `Q1_TASK_LLM_KEY`。这个选项会把任务句子发给配置的服务。也可以在对应版本的工作树直接运行 `python -m supermimic terrain --spec task.json --run-dir logs/my-terrain`，其中任务定义可以写成：
+
+```json
+{"skills":["stairs_up","stairs_down","grass_up","grass_down"],"stairs_speed":0.35,"run_speed":0.95}
+```
+
+草坡采用分段坡度、摩擦和接触柔度近似。策略读取关节与 IMU 信息、路线指令和仿真的局部地面高度。混合测试从新种子生成直线连续路线，重排所选地形，各段之间连续行进。原生 CPU MuJoCo 用冻结策略在每条路线上只试一次，分段检查速度（目标的 72% 至 145%）、完整通行、草坡跑动时的腾空与交替支撑，终点要求双脚着地停稳 1 秒。默认 24 条路线、至少 20 条成功通过验收。详见 `mixed-test.json` 的逐段结果和 `mixed-route-000.gif` 的第一条测试回放。
+
 ## Q1 起身训练短测（A6000 × 8）
 
 从仓库已有的 50 Hz LaFAN 轨迹取三段起身窗口。准备脚本用 MuJoCo 计算静态地面距离，并抬高穿地帧的根部。参考目录的 `report.json` 记录原始帧号和抬高量。此处理只修正静态地面穿透，片段只用于验证训练链路。
