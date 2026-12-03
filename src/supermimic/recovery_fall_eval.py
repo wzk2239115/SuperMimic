@@ -4,7 +4,7 @@ import json
 import multiprocessing
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -35,6 +35,8 @@ class Config:
   """Optional cross-check of the full floor-to-stand evaluation horizon."""
   trace_dir: Path | None = None
   """Save every successful replay and the first example from each pose class."""
+  required_stand_steps: int = field(default=STAND_STEPS, kw_only=True)
+  """Extend the observation tail for longer holds with the original deadline to begin standing."""
   workers: int = 1
   """CPU processes. Each runs its own MuJoCo world with one Torch thread."""
 
@@ -84,7 +86,9 @@ def evaluation_horizon(cfg: Config, payload: dict) -> int:
     cfg.episode_steps is not None and cfg.episode_steps != horizon
   ):
     raise ValueError(f"Expected a full floor evaluation horizon of {horizon} steps")
-  return horizon
+  if cfg.required_stand_steps < STAND_STEPS:
+    raise ValueError("Cannot shorten the original strict hold")
+  return horizon + cfg.required_stand_steps - STAND_STEPS
 
 
 def strict_floor_standing(
@@ -103,14 +107,19 @@ def strict_floor_standing(
 
 @torch.inference_mode()
 def evaluate_rows(
-  cfg: Config, indices: list[int], examples: set[int], controller_factory=None
+  cfg: Config,
+  indices: list[int],
+  examples: set[int],
+  controller_factory=None,
+  *,
+  env_class=FloorRecoveryEnv,
 ) -> list[dict]:
   torch.set_num_threads(1)
   robot = Q1Robot(cfg.robot_xml)
   starts = RecoveryStarts.load(cfg.starts, robot, "cpu")
   payload = checkpoint_on(cfg.checkpoint, robot, "cpu")
   episode_steps = evaluation_horizon(cfg, payload)
-  env = FloorRecoveryEnv(robot, starts, 1, "cpu", episode_steps, STAND_STEPS)
+  env = env_class(robot, starts, 1, "cpu", episode_steps, cfg.required_stand_steps)
   model = policy_from_checkpoint(payload, env, "cpu")
   if not isinstance(model, FloorActorCritic):
     raise ValueError("Expected a token-conditioned floor recovery actor")
@@ -124,6 +133,7 @@ def evaluate_rows(
     label = starts.labels[int(starts.class_ids[index])]
     obs, _ = env.reset(ids, torch.tensor([index]))
     controller = new_controller() if new_controller else None
+    quiet = getattr(controller, "quiet_standing", None)
     initial = meter.read()
     if (
       initial.height_m > 0.25
@@ -133,6 +143,8 @@ def evaluate_rows(
       raise ValueError(f"Row {index} ({label}) is not a settled floor-start posture")
     qpos = [meter.live.qpos.copy()] if cfg.trace_dir else []
     contacts = [env._active_contacts()[0].numpy().copy()] if cfg.trace_dir else []
+    sample = getattr(controller, "trace_sample", None) if cfg.trace_dir else None
+    diagnostics = [sample(False)] if sample else []
     tokens: list[int] = []
     peak = initial.height_m
     supported_run = lift_run = stand_run = longest_stand = 0
@@ -173,7 +185,9 @@ def evaluate_rows(
         support = meter.read()
         supported = support.loaded and not support.other_contacts
         lifted = supported and height >= 0.28 and support.torso_up_cos >= 0.80
-        standing = strict_floor_standing(env, meter, support)
+        standing = strict_floor_standing(env, meter, support) and (
+          quiet is None or quiet()
+        )
       supported_run = supported_run + 1 if supported else 0
       lift_run = lift_run + 1 if lifted else 0
       stand_run = stand_run + 1 if standing else 0
@@ -186,11 +200,15 @@ def evaluate_rows(
         first_stand = step
       if controller is not None:
         controller.observe(step, flags, support)
-      if stand_run == STAND_STEPS or (
+      if sample:
+        diagnostics.append(sample(standing))
+      if stand_run == cfg.required_stand_steps or (
         controller is not None and controller.stop_reason
       ):
         break
-    passed = stand_run == STAND_STEPS
+    passed = stand_run == cfg.required_stand_steps and (
+      controller is None or not controller.stop_reason
+    )
     if numeric_failure:
       failure = "simulation_or_policy_error"
     elif passed:
@@ -243,6 +261,14 @@ def evaluate_rows(
           start_index=index,
           pose_class=label,
           stand_passed=passed,
+          **(
+            {
+              key: np.stack([frame[key] for frame in diagnostics])
+              for key in diagnostics[0]
+            }
+            if diagnostics
+            else {}
+          ),
         )
       row["trace"] = str(path.resolve())
     rows.append(row)
@@ -329,7 +355,7 @@ def run(
     "evaluated_starts": len(rows),
     "stand_passed": summary["stand_passed"],
     "success_rate": summary["success_rate"],
-    "required_stand_steps": STAND_STEPS,
+    "required_stand_steps": cfg.required_stand_steps,
     "per_pose_class": {
       label: aggregate([r for r in rows if r["pose_class"] == label])
       for label in starts.labels

@@ -175,7 +175,7 @@ class MicroLiftRecoveryEnv(RecoveryEnv):
       )
       return wp.to_torch(self._warp_contacts).bool()
 
-    flags = np.zeros((self.num_envs, 3), dtype=np.bool_)
+    flags = np.zeros((self.num_envs, self._contact_channels), dtype=np.bool_)
     loads = np.zeros((self.num_envs, 2), dtype=np.float32)
     wrench = np.zeros(6)
     for world, (model, data) in enumerate(

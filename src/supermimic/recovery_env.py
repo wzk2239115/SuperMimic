@@ -57,6 +57,8 @@ class RecoveryEnv:
   critic additionally sees simulated root height/velocity and active contacts.
   """
 
+  _contact_channels = 3
+
   def __init__(
     self,
     robot: Q1Robot,
@@ -109,10 +111,12 @@ class RecoveryEnv:
     self.stand_count = torch.zeros(num_envs, dtype=torch.long, device=device)
     self.episode_age = torch.zeros_like(self.stand_count)
     self.support_contacts = torch.zeros((num_envs, 3), dtype=torch.bool, device=device)
-    self._geom_roles = _find_geom_roles(robot.model)
+    self._geom_roles = self._contact_roles(robot.model)
     if device.startswith("cuda"):
       self._warp_geom_roles = wp.array(self._geom_roles, dtype=wp.int32, device=device)
-      self._warp_contacts = wp.zeros((num_envs, 3), dtype=wp.int32, device=device)
+      self._warp_contacts = wp.zeros(
+        (num_envs, self._contact_channels), dtype=wp.int32, device=device
+      )
 
   @torch.no_grad()
   def reset(self, ids: Tensor, start_indices: Tensor) -> tuple[Tensor, Tensor]:
@@ -154,6 +158,8 @@ class RecoveryEnv:
     )
     return actor, critic
 
+  _contact_roles = staticmethod(_find_geom_roles)
+
   def _active_contacts(self) -> Tensor:
     """Foot support means an active MuJoCo floor constraint, not a force sensor."""
     if self.device.startswith("cuda"):
@@ -176,7 +182,7 @@ class RecoveryEnv:
           device=self.device,
         )
       return wp.to_torch(self._warp_contacts).bool()
-    contacts = np.zeros((self.num_envs, 3), dtype=np.bool_)
+    contacts = np.zeros((self.num_envs, self._contact_channels), dtype=np.bool_)
     for world, data in enumerate(self.simulator.cpu_data):
       for contact in data.contact:
         if contact.efc_address < 0 or min(contact.geom) < 0:

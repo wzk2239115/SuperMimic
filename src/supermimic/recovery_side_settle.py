@@ -53,11 +53,14 @@ class SideSettler:
     self.imbalance = torch.zeros_like(self.height)
     self.tick = 0
 
-  def balance_action(self):
+  def balance_target(self):
     t = ((self.tick - self.trigger + 1) / self.ramp).clamp(0, 1)
     anchor = torch.lerp(self.entry, self.nominal, (t * t * (3 - 2 * t))[:, None])
     anchor[:, self.ankles] += (self.load_gain * self.imbalance * t)[:, None]
-    return upright_teacher_actions(self.env, anchor)
+    return anchor
+
+  def balance_action(self):
+    return upright_teacher_actions(self.env, self.balance_target())
 
   def action(self, floor_action):
     return torch.where((self.trigger > 0)[:, None], self.balance_action(), floor_action)
