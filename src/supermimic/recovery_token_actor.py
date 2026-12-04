@@ -37,6 +37,8 @@ class TokenHeads(nn.Module):
 
 
 class FloorActorCritic(ActorCritic):
+  heads_type = TokenHeads
+
   def __init__(
     self,
     obs_dim: int,
@@ -49,7 +51,7 @@ class FloorActorCritic(ActorCritic):
     super().__init__(
       obs_dim, privileged_dim, action_dim, hidden, fixed_action_std=fixed_action_std
     )
-    self.actor = TokenHeads(obs_dim, hidden, action_dim)
+    self.actor = self.heads_type(obs_dim, hidden, action_dim)
 
   @staticmethod
   def _select(means: Tensor, tokens: Tensor) -> Tensor:
@@ -104,6 +106,48 @@ class FloorActorCritic(ActorCritic):
     expert = self._select(means, tokens)
     # tanh(latent) is proportional to the physical per-tick joint target change.
     return F.cross_entropy(logits, tokens) + F.mse_loss(expert.tanh(), actions.tanh())
+
+
+class MotorTokenHeads(TokenHeads):
+  """Learn motor corrections even where the parent expert's tanh saturated."""
+
+  def __init__(self, obs_dim, hidden, action_dim):
+    super().__init__(obs_dim, hidden, action_dim)
+    self.correction = nn.Linear(hidden, len(PHASE_NAMES) * action_dim)
+    nn.init.zeros_(self.correction.weight)
+    nn.init.zeros_(self.correction.bias)
+
+  def forward(self, obs):
+    features = self.features(obs)
+    means = self.experts(features).tanh() + self.correction(features.tanh())
+    return self.router(features), means.unflatten(-1, (len(PHASE_NAMES), -1))
+
+
+class CleanFloorActorCritic(FloorActorCritic):
+  heads_type = MotorTokenHeads
+
+  @staticmethod
+  def simulation_action(motor_sample):
+    # Keep the pre-clipping Gaussian sample for PPO likelihoods.
+    bound = 1.0 - torch.finfo(motor_sample.dtype).eps / 2
+    interior = motor_sample.clamp(-bound, bound).atanh()
+    # tanh(±20) gives the original saturated motor command exactly in fp32.
+    return torch.where(motor_sample.abs() >= 1, 20 * motor_sample.sign(), interior)
+
+  def deterministic(self, obs):
+    return self.simulation_action(super().deterministic(obs))
+
+  def initialize_from_floor(self, state):
+    incompatible = self.load_state_dict(state, strict=False)
+    if (
+      set(incompatible.missing_keys)
+      != {"actor.correction.weight", "actor.correction.bias"}
+      or incompatible.unexpected_keys
+    ):
+      raise ValueError("Incompatible parent for clean floor fine-tuning")
+    # Exploration now measures a fraction of the motor increment, not an old latent.
+    with torch.no_grad():
+      self.log_std.fill_(math.log(0.06))
 
 
 @dataclass(frozen=True)

@@ -88,7 +88,10 @@ def evaluation_horizon(cfg: Config, payload: dict) -> int:
     raise ValueError(f"Expected a full floor evaluation horizon of {horizon} steps")
   if cfg.required_stand_steps < STAND_STEPS:
     raise ValueError("Cannot shorten the original strict hold")
-  return horizon + cfg.required_stand_steps - STAND_STEPS
+  trained_hold = (
+    payload["stand_steps"] if payload.get("goal") == "clean_recovery" else STAND_STEPS
+  )
+  return horizon + cfg.required_stand_steps - trained_hold
 
 
 def strict_floor_standing(

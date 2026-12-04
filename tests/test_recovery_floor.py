@@ -5,6 +5,7 @@ from pathlib import Path
 
 import torch
 
+from supermimic.recovery_clean import CleanMonitor
 from supermimic.recovery_floor import (
   FloorRecoveryEnv,
   FloorStartSampler,
@@ -13,6 +14,23 @@ from supermimic.recovery_floor import (
 )
 from supermimic.recovery_starts import RecoveryStarts
 from supermimic.robot import Q1Robot
+
+
+def test_clean_failure_latch_clears_only_for_recycled_worlds():
+  ages = torch.tensor([11, 57])
+  monitor = CleanMonitor(ages)
+  feet = torch.tensor([[True, True, False]] * 2)
+  no = torch.zeros(2, dtype=torch.bool)
+  for _ in range(3):
+    monitor.update(
+      ages, torch.full((2,), 0.4), feet, torch.full((2,), 14.0), no, no, no
+    )
+  assert monitor.failure.tolist() == [1, 1]
+  monitor.reset(torch.tensor([0]))
+  assert monitor.first_lift.tolist() == [0, 57]
+  monitor.update(ages, torch.full((2,), 0.18), feet, torch.zeros(2), no, no, no)
+  assert monitor.failure.tolist() == [0, 1]
+  assert monitor.armed.tolist() == [False, True]
 
 
 def test_curriculum_mass_is_independent_of_rows_per_class():

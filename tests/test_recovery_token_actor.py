@@ -3,7 +3,36 @@
 import torch
 from torch.distributions import Categorical, Independent, MixtureSameFamily, Normal
 
-from supermimic.recovery_token_actor import Demonstration, FloorActorCritic
+from supermimic.recovery_token_actor import (
+  CleanFloorActorCritic,
+  Demonstration,
+  FloorActorCritic,
+)
+
+
+def test_motor_warm_start_preserves_saturated_commands_and_scores_unclipped_samples():
+  torch.manual_seed(981)
+  parent = FloorActorCritic(6, 8, 4, 12)
+  policy = CleanFloorActorCritic(6, 8, 4, 12)
+  with torch.no_grad():
+    parent.actor.experts.bias.copy_(torch.linspace(-90, 90, 12))
+  policy.initialize_from_floor(parent.state_dict())
+  obs, critic = torch.randn(48, 6), torch.randn(48, 8)
+  torch.testing.assert_close(
+    policy.deterministic(obs).tanh(),
+    parent.deterministic(obs).tanh(),
+    atol=1.1e-6,
+    rtol=0,
+  )
+  samples, old_logp, _ = policy.act(obs, critic)
+  assert (samples.abs() > 1).any()
+  logp, _, _ = policy.evaluate(obs, critic, samples)
+  torch.testing.assert_close(logp, old_logp)
+  torch.testing.assert_close(
+    policy.simulation_action(samples).tanh(), samples.clamp(-1, 1), atol=1.1e-6, rtol=0
+  )
+  (-logp.mean()).backward()
+  assert policy.actor.correction.weight.grad.norm() > 0
 
 
 def test_router_ppo_scores_the_sampled_mixture_and_runs_one_expert_at_eval():

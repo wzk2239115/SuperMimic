@@ -17,7 +17,9 @@ from supermimic.checkpoint import StopRequest, atomic_save
 from supermimic.distributed import Distributed
 from supermimic.recovery_balance import BalanceHandoff, balance_demonstrations
 from supermimic.recovery_basin import BasinRecoveryEnv
+from supermimic.recovery_clean import HOLD, CleanPolicyEnv
 from supermimic.recovery_crouch import CrouchRecoveryEnv
+from supermimic.recovery_deep_teacher import STAND_STEPS
 from supermimic.recovery_env import RecoveryEnv
 from supermimic.recovery_floor import (
   FLOOR_CLASSES,
@@ -33,6 +35,7 @@ from supermimic.recovery_micro_lift import MicroLiftRecoveryEnv
 from supermimic.recovery_ppo import ActorCritic, RolloutBatch, compute_gae, update_ppo
 from supermimic.recovery_starts import RecoveryStarts
 from supermimic.recovery_token_actor import (
+  CleanFloorActorCritic,
   FloorActorCritic,
   load_demonstration,
   load_library,
@@ -51,7 +54,12 @@ class TrainCfg:
   output_dir: Path
   device: str = "cpu"
   goal: Literal[
-    "stand", "crouch", "micro_lift", "floor_recovery", "support_handoff"
+    "stand",
+    "crouch",
+    "micro_lift",
+    "floor_recovery",
+    "support_handoff",
+    "clean_recovery",
   ] = "stand"
   demonstration: Path | None = None
   """Successful floor-to-standing teacher episode with action and token labels."""
@@ -59,6 +67,8 @@ class TrainCfg:
   """Frozen verified Q1 references for multi-clip imitation and posture guidance."""
   settling_parent: Path | None = None
   """Warm-start a new floor finetune, retaining the parent as a teacher below lift height."""
+  clean_parent: Path | None = None
+  """Floor policy whose weights initialize end-to-end clean recovery."""
   imitation_updates: int = 300
   """Supervised warm-up updates before floor-recovery PPO when a demo is supplied."""
   imitation_batch_size: int = 256
@@ -90,6 +100,8 @@ class TrainCfg:
   epochs: int = 3
   minibatches: int = 4
   save_interval: int = 20
+  save_seconds: int = 0
+  """Also save when cumulative training time crosses this interval."""
   max_wall_seconds: int = 0
   seed: int = 0
   cpu_threads: int = 4
@@ -139,8 +151,14 @@ def pose_counts(success: Tensor, completed: Tensor, labels: tuple[str, ...]) -> 
   }
 
 
+def policy_type(goal):
+  if goal == "clean_recovery":
+    return CleanFloorActorCritic
+  return FloorActorCritic if goal in TOKEN_GOALS else ActorCritic
+
+
 def policy_from_checkpoint(payload: dict, env: RecoveryEnv, device: str) -> ActorCritic:
-  architecture = FloorActorCritic if payload.get("goal") in TOKEN_GOALS else ActorCritic
+  architecture = policy_type(payload.get("goal"))
   model = architecture(
     env.actor_obs_dim,
     env.critic_obs_dim,
@@ -174,6 +192,11 @@ def support_start_sampler(starts: RecoveryStarts) -> FloorStartSampler:
 def build_pools(
   cfg: TrainCfg, starts: RecoveryStarts
 ) -> dict[str, Tensor | FloorStartSampler]:
+  if cfg.goal == "clean_recovery":
+    if not set(FLOOR_CLASSES).issubset(starts.labels):
+      raise ValueError("Clean training needs all six classes of fallen starts")
+    # Also revisit the archived supported states to learn the long hold.
+    return {"clean_falls": FloorStartSampler.build(starts, "random_falls")}
   if cfg.settling_parent:
     return {
       "settle_entries": settling_sampler(starts, True),
@@ -205,6 +228,8 @@ def build_pools(
 
 
 def stage_for(update: int, cfg: TrainCfg) -> str:
+  if cfg.goal == "clean_recovery":
+    return "clean_falls"
   if cfg.settling_parent:
     return "settle_entries" if update <= cfg.reverse_updates else "settle_from_floor"
   if cfg.goal == "support_handoff":
@@ -250,8 +275,15 @@ def rollout(
   micro_lift = isinstance(env, MicroLiftRecoveryEnv) and not env.standing_goal
   for _ in range(steps):
     action, log_prob, value = model.act(obs, critic)
-    next_obs, next_critic, reward, success, timeout = env.step(action)
+    applied = (
+      model.simulation_action(action)
+      if isinstance(model, CleanFloorActorCritic)
+      else action
+    )
+    next_obs, next_critic, reward, success, timeout = env.step(applied)
     terminated = success
+    if isinstance(env, CleanPolicyEnv):
+      terminated = success | (env.monitor.failure != 0)
     if micro_lift:
       lost_support = (
         ~env.support_contacts[:, :2].all(dim=-1) | env.support_contacts[:, 2]
@@ -330,10 +362,26 @@ def train(cfg: TrainCfg) -> None:
     cfg.upright_updates,
     cfg.crouch_updates,
     cfg.max_wall_seconds,
+    cfg.save_seconds,
     cfg.seed,
   )
   if min(positive) < 1 or min(nonnegative) < 0 or cfg.stand_steps > cfg.episode_steps:
     raise ValueError("Invalid recovery updates, environment counts, or episode lengths")
+  if (cfg.goal == "clean_recovery") != (cfg.clean_parent is not None):
+    raise ValueError("Clean recovery requires --clean-parent")
+  if cfg.clean_parent and (
+    cfg.init_actor
+    or cfg.settling_parent
+    or cfg.demonstration_library
+    or cfg.demonstration
+    or cfg.balance_imitation
+    or cfg.randomize
+    or cfg.start_class
+    or cfg.stand_steps != HOLD
+  ):
+    raise ValueError(
+      "Clean recovery uses its floor parent, six physical conditions and the full clean hold"
+    )
   if not 0.0 <= cfg.crouch_balance_weight <= 1.0 or (
     cfg.crouch_balance_weight and cfg.goal != "crouch"
   ):
@@ -399,7 +447,7 @@ def train_group(
 ) -> None:
   with group.checked("initialize recovery task"):
     torch.manual_seed(cfg.seed + group.rank)
-    if cfg.demonstration_library and device.startswith("cuda"):
+    if (cfg.demonstration_library or cfg.clean_parent) and device.startswith("cuda"):
       torch.set_float32_matmul_precision("high")
     robot = Q1Robot(cfg.robot_xml).to(device)
     starts = RecoveryStarts.load(cfg.starts, robot, device)
@@ -407,7 +455,14 @@ def train_group(
     if cfg.balance_imitation and not cfg.resume:
       balance_starts = starts.pool(("upright",))
     env_args = (robot, starts, num_envs, device, cfg.episode_steps, cfg.stand_steps)
-    if cfg.goal == "support_handoff":
+    if cfg.clean_parent:
+      # Four GPUs per physics step. The fourth pair replicates nominal friction.
+      env = CleanPolicyEnv(
+        *env_args,
+        physics_timestep=(0.002, 0.001)[group.rank % 2],
+        friction=(0.6, 0.4, 0.8)[(group.rank // 2) % 3],
+      )
+    elif cfg.goal == "support_handoff":
       env = BasinRecoveryEnv(*env_args, randomize=cfg.randomize)
     elif cfg.goal == "floor_recovery":
       floor_type = GuidedFloorEnv if cfg.demonstration_library else FloorRecoveryEnv
@@ -431,7 +486,7 @@ def train_group(
       )
     else:
       env = RecoveryEnv(*env_args, randomize=cfg.randomize)
-    architecture = FloorActorCritic if cfg.goal in TOKEN_GOALS else ActorCritic
+    architecture = policy_type(cfg.goal)
     demonstration = (
       load_demonstration(cfg.demonstration, robot, device)
       if cfg.demonstration
@@ -506,14 +561,56 @@ def train_group(
         if key.startswith("actor.")
       }
       model.actor.load_state_dict(actor)
-    optimizer = torch.optim.Adam(model.parameters(), lr=cfg.learning_rate)
+    if cfg.clean_parent:
+      # Parent logits and latent means can be very large. Keep their first updates
+      # small while the new motor correction and value function learn the task.
+      inherited = [
+        p
+        for name, p in model.actor.named_parameters()
+        if not name.startswith("correction.")
+      ]
+      optimizer = torch.optim.Adam(
+        [
+          {"params": inherited, "lr": cfg.learning_rate * 0.04, "lr_scale": 0.04},
+          {
+            "params": [*model.actor.correction.parameters(), model.log_std],
+            "lr_scale": 1.0,
+          },
+          {"params": model.critic.parameters(), "lr_scale": 1.0},
+        ],
+        lr=cfg.learning_rate,
+      )
+    else:
+      optimizer = torch.optim.Adam(model.parameters(), lr=cfg.learning_rate)
     with cfg.starts.open("rb") as stream:
       starts_digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if cfg.clean_parent:
+      parent = checkpoint_on(cfg.clean_parent, robot, device)
+      if (
+        parent.get("goal") != "floor_recovery"
+        or parent["hidden"] != cfg.hidden
+        or parent["starts_sha256"] != starts_digest
+        or cfg.episode_steps != parent["episode_steps"] + HOLD - STAND_STEPS
+      ):
+        raise ValueError(
+          "Clean PPO requires the original floor actor, train bank and recovery deadline"
+        )
+      with cfg.clean_parent.open("rb") as stream:
+        source_metadata["clean_parent_sha256"] = hashlib.file_digest(
+          stream, "sha256"
+        ).hexdigest()
+      source_metadata["source_update"] = parent["update"]
+      if not cfg.resume:
+        model.initialize_from_floor(parent["model"])
     first_update = 1
     previous_seconds = 0.0
     previous_steps = 0
     if cfg.resume:
       payload = checkpoint_on(cfg.resume, robot, device)
+      if source_metadata.get("clean_parent_sha256") != payload.get(
+        "clean_parent_sha256"
+      ):
+        raise ValueError("Resume requires the same clean parent")
       if payload.get("settling_parent_sha256") != source_metadata.get(
         "settling_parent_sha256"
       ):
@@ -562,8 +659,9 @@ def train_group(
           raise ValueError("Prefix imitation requires the original demonstration")
       model.load_state_dict(payload["model"])
       optimizer.load_state_dict(payload["optimizer"])
-      for param_group in optimizer.param_groups:
-        param_group["lr"] = cfg.learning_rate
+      if not cfg.clean_parent:
+        for param_group in optimizer.param_groups:
+          param_group["lr"] = cfg.learning_rate
       previous_seconds = float(payload.get("training_seconds", 0.0))
       first_update = payload["update"] + 1
       previous_steps = payload.get("global_env_steps")
@@ -653,6 +751,7 @@ def train_group(
   ids = torch.arange(num_envs, device=device)
   stage = None
   selected = torch.empty_like(ids)
+  last_save_seconds = previous_seconds
   for update in range(first_update, cfg.updates + 1):
     phase = stage_for(update, cfg)
     pool = pools[phase]
@@ -672,9 +771,17 @@ def train_group(
       group,
       epochs=cfg.epochs,
       minibatches=cfg.minibatches,
+      entropy_coefficient=0.0001 if cfg.clean_parent else 0.005,
       imitation_loss=auxiliary_loss,
       imitation_weight=cfg.imitation_weight,
     )
+    if cfg.clean_parent:
+      kl = stats["approx_kl"]
+      multiplier = 0.5 if kl > 0.025 else (1.05 if kl < 0.005 else 1.0)
+      for params in optimizer.param_groups:
+        nominal = cfg.learning_rate * params["lr_scale"]
+        params["lr"] = min(nominal, max(nominal * 0.05, params["lr"] * multiplier))
+      stats["motor_learning_rate"] = optimizer.param_groups[1]["lr"]
     group.sum_(success)
     group.sum_(completed)
     group.sum_(reward)
@@ -684,6 +791,13 @@ def train_group(
       or bool(group.main and cfg.max_wall_seconds and elapsed >= cfg.max_wall_seconds)
     )
     save_now = stop_now or update == cfg.updates or update % cfg.save_interval == 0
+    training_time = previous_seconds + elapsed
+    if cfg.save_seconds and (
+      int(training_time // cfg.save_seconds)
+      > int(last_save_seconds // cfg.save_seconds)
+      or last_save_seconds < 300 <= training_time
+    ):
+      save_now = True
     with group.checked("save recovery metrics and checkpoint"):
       if group.main:
         global_steps = (
@@ -709,6 +823,7 @@ def train_group(
           stream.write(json.dumps(metrics) + "\n")
         print(json.dumps(metrics), flush=True)
         if save_now:
+          last_save_seconds = training_time
           checkpoint = cfg.output_dir / f"recovery_{update}.pt"
           atomic_save(
             {
@@ -836,6 +951,8 @@ def evaluate(cfg: EvalCfg) -> None:
     env = BasinRecoveryEnv(*env_args)
   elif goal == "floor_recovery":
     env = FloorRecoveryEnv(*env_args)
+  elif goal == "clean_recovery":
+    env = CleanPolicyEnv(*env_args)
   else:
     env_class = CrouchRecoveryEnv if goal == "crouch" else RecoveryEnv
     env = env_class(*env_args)
@@ -878,6 +995,8 @@ def evaluate(cfg: EvalCfg) -> None:
         finished, height, torch.maximum(height, env.simulator.qpos[:, 2])
       )
       finished |= stood_up | timeout
+      if isinstance(env, CleanPolicyEnv):
+        finished |= env.monitor.failure != 0
       if goal == "micro_lift":
         finished |= (
           ~env.support_contacts[:, :2].all(dim=-1) | env.support_contacts[:, 2]

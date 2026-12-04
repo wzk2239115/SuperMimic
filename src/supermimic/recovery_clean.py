@@ -119,6 +119,10 @@ class CleanMonitor:
     self.head_free = torch.zeros_like(like)
     self.head_cleared = torch.zeros_like(like, dtype=torch.bool)
 
+  def reset(self, ids):
+    for field in vars(self).values():
+      field[ids] = 0
+
   def update(self, tick, h, flags, joint_speed, handed_off, retries, head_contact):
     feet = flags[:, :2].all(-1) & ~flags[:, 2]
     self.rising = torch.where((feet & (h >= 0.32)) | (h >= 0.37), self.rising + 1, 0)
@@ -149,6 +153,103 @@ class CleanMonitor:
       self.failure = torch.where((self.failure == 0) & violation, code, self.failure)
 
 
+class CleanPolicyEnv(CleanFloorEnv):
+  """PPO receives the sampled policy action from first contact through the hold."""
+
+  def __init__(self, *args, **kwargs):
+    super().__init__(*args, **kwargs)
+    self.monitor = CleanMonitor(self.stand_count)
+    self.no_handoff = torch.zeros_like(self.stand_count, dtype=torch.bool)
+    self.previous_command = torch.zeros_like(self.simulator.last_action)
+
+  def reset(self, ids, start_indices):
+    self.monitor.reset(ids)
+    self.previous_command[ids] = 0
+    return super().reset(ids, start_indices)
+
+  def _is_standing(self, state):
+    self.standing_posture = super()._is_standing(state)
+    return self.standing_posture & (state[:, 35:57].abs().amax(-1) <= QUIET_JOINT)
+
+  @torch.no_grad()
+  def step(self, action):
+    obs, critic, reward, success, timeout = super().step(action)
+    sim, m = self.simulator, self.monitor
+    speed = sim.qvel[:, 6:].abs().amax(-1)
+    height = sim.qpos[:, 2]
+    m.update(
+      self.episode_age,
+      height,
+      self.support_contacts,
+      speed,
+      self.no_handoff,
+      self.no_handoff,
+      self.head_contact,
+    )
+    command = action.tanh()
+    reward -= 0.012 * (command - self.previous_command).square().mean(-1)
+    self.previous_command.copy_(command)
+    reward -= 0.03 * ((speed - 6.0) / 6.0).clamp(0, 2)
+    reward -= 0.15 * (m.peak - height).clamp(0, 0.3) * m.armed
+    reward -= 0.09 * (m.armed & self.support_contacts[:, 2])
+    # Dense stillness credit is gated by a loaded, upright standing posture.
+    reward += 0.06 * self.standing_posture / (1 + (speed / QUIET_JOINT).square())
+    reward += 0.12 * (self.stand_count > 0)
+    failed = m.failure != 0
+    return (
+      obs,
+      critic,
+      reward + 10.0 * (success & ~failed) - 4.0 * failed,
+      success & ~failed,
+      timeout,
+    )
+
+
+def monitor_native(env, monitor, step, support, handed_off, retries):
+  contacts = env.support_contacts
+  if support is not None and support.other_contacts:
+    contacts = contacts.clone()
+    contacts[:, 2] = True
+  monitor.update(
+    step,
+    env.simulator.qpos[:, 2],
+    contacts,
+    env.simulator.qvel[:, 6:].abs().amax(-1),
+    handed_off,
+    retries,
+    env.head_contact,
+  )
+  code = monitor.failure.item()
+  return monitor.reasons[code - 1] if code else None
+
+
+class NativeCleanPolicy:
+  """Measure clean criteria without changing any action from the actor."""
+
+  def __init__(self, env, model):
+    self.env, self.model = env, model
+    self.monitor = CleanMonitor(env.stand_count)
+    self.no_handoff = torch.zeros_like(env.stand_count, dtype=torch.bool)
+    self.stop_reason = None
+
+  def action(self, obs):
+    return self.model.deterministic(obs), int(self.model.token_ids(obs).item())
+
+  def quiet_standing(self):
+    return bool(self.env.simulator.qvel[:, 6:].abs().amax() <= QUIET_JOINT)
+
+  def observe(self, step, flags, support):
+    self.stop_reason = monitor_native(
+      self.env, self.monitor, step, support, self.no_handoff, self.no_handoff
+    )
+
+  def horizon_reason(self):
+    return None
+
+  def report(self):
+    return {"first_lift_guard_step": self.monitor.first_lift.item() or None}
+
+
 class NativeCleanController(NativeSideController):
   def __init__(self, env, model, settings):
     self.control = CleanSettler(env, [settings])
@@ -167,22 +268,9 @@ class NativeCleanController(NativeSideController):
   def observe(self, step, flags, support):
     super().observe(step, flags, support)
     env = self.control.env
-    observed = env.support_contacts
-    if support is not None and support.other_contacts:
-      observed = observed.clone()
-      observed[:, 2] = True
-    self.monitor.update(
-      step,
-      env.simulator.qpos[:, 2],
-      observed,
-      env.simulator.qvel[:, 6:].abs().amax(-1),
-      self.control.first > 0,
-      self.control.retries,
-      env.head_contact,
+    self.stop_reason = monitor_native(
+      env, self.monitor, step, support, self.control.first > 0, self.control.retries
     )
-    code = self.monitor.failure.item()
-    if code:
-      self.stop_reason = self.monitor.reasons[code - 1]
 
   def trace_sample(self, quiet):
     env = self.control.env
