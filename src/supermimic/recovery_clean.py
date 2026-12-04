@@ -18,6 +18,13 @@ class CleanFloorEnv(FloorRecoveryEnv):
   # Read head contact from the same solver constraints as foot and body support.
   _contact_channels = 4
 
+  def __init__(self, robot, *args, physics_timestep=0.002, friction=None, **kwargs):
+    self.physics_timestep = physics_timestep
+    self.motor_period = 0.002
+    if friction is not None:
+      robot.model.geom_friction[robot.model.geom("floor").id, 0] = friction
+    super().__init__(robot, *args, **kwargs)
+
   @staticmethod
   def _contact_roles(model):
     roles = FloorRecoveryEnv._contact_roles(model)

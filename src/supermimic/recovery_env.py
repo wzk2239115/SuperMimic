@@ -57,6 +57,8 @@ class RecoveryEnv:
   critic additionally sees simulated root height/velocity and active contacts.
   """
 
+  physics_timestep = 0.002
+  motor_period = None
   _contact_channels = 3
 
   def __init__(
@@ -105,7 +107,8 @@ class RecoveryEnv:
       num_envs,
       device,
       use_tn=True,
-      physics_timestep=0.002,
+      physics_timestep=self.physics_timestep,
+      motor_period=self.motor_period,
       capture_reset=device.startswith("cuda"),
     )
     self.stand_count = torch.zeros(num_envs, dtype=torch.long, device=device)

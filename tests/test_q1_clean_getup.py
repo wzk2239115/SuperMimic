@@ -54,3 +54,41 @@ def test_airborne_window_and_retry():
     "airborne",
     "returned_to_floor_controller",
   ]
+
+
+def test_cross_physics_acceptance_requires_the_same_start(monkeypatch):
+  from pathlib import Path
+
+  monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "tools"))
+  from search_q1_clean_8gpu import intersect_conditions
+
+  def case(mu, passes):
+    episodes = [
+      dict(
+        start_index=index,
+        pose_class="face_up",
+        stand_passed=ok,
+        failure=None if ok else "fell_after_lift",
+        stand_confirmed_step=700 if ok else None,
+        longest_strict_stand_steps=500 if ok else 30,
+      )
+      for index, ok in enumerate(passes)
+    ]
+    return dict(
+      heldout_sha256="bank",
+      checkpoint_sha256="policy",
+      settings={},
+      episodes=episodes,
+      per_pose_class={"face_up": {}},
+      floor_friction=mu,
+      physics_timestep_s=0.002,
+      stand_passed=sum(passes),
+    )
+
+  pair = intersect_conditions(
+    [case(0.4, [True, False, True]), case(0.8, [False, True, True])]
+  )
+  assert pair["stand_passed"] == 1
+  assert [r["start_index"] for r in pair["episodes"] if r["stand_passed"]] == [2]
+  assert pair["episodes"][0]["stand_confirmed_step"] is None
+  assert pair["episodes"][0]["failed_conditions"][0]["friction"] == 0.8

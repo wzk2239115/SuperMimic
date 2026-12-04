@@ -188,3 +188,31 @@ def test_reset_without_extra_forward_preserves_next_physics_steps(
     torch.testing.assert_close(
       first.step(actions), second.step(actions), rtol=1e-6, atol=1e-6
     )
+
+
+def test_pd_holds_applied_motor_torque_for_two_integrator_steps(
+  constant_robot, monkeypatch
+):
+  sim = Q1Simulator(
+    constant_robot, 2, "cpu", physics_timestep=0.001, motor_period=0.002
+  )
+  sim.reset(torch.arange(2), reset_states(constant_robot), randomize=False)
+  recorded = []
+  step = mujoco.mj_step
+
+  def record(model, data):
+    if data is sim.cpu_data[0]:
+      recorded.append(data.ctrl.copy())
+    step(model, data)
+
+  monkeypatch.setattr(mujoco, "mj_step", record)
+  sim.step(torch.full((2, constant_robot.model.nu), 0.2))
+  assert len(recorded) == 20
+  np.testing.assert_array_equal(recorded[::2], recorded[1::2])
+  assert np.max(np.abs(np.diff(recorded[::2], axis=0))) > 0.001
+  assert sim.cpu_data[0].time == pytest.approx(0.020)
+
+
+def test_pd_cannot_be_fractional_physics_ticks(constant_robot):
+  with pytest.raises(ValueError, match="align"):
+    Q1Simulator(constant_robot, 1, "cpu", physics_timestep=0.001, motor_period=0.0015)

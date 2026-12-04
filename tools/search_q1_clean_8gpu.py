@@ -44,6 +44,8 @@ from supermimic.recovery_train import checkpoint_on, policy_from_checkpoint
 from supermimic.robot import Q1Robot
 
 SEARCH_SHARE = 0.90
+PHYSICS_STEPS = (0.002, 0.001)
+FRICTIONS = (0.6, 0.4, 0.8)
 
 BOUNDS = dict(
   height=(0.357, 0.408),
@@ -86,7 +88,7 @@ def propose(rng, count, incumbent, parents):
 
 
 class Worlds:
-  def __init__(self, device, train, checkpoint, size):
+  def __init__(self, device, train, checkpoint, size, physics_timestep=0.002):
     torch.set_num_threads(1)
     if device.startswith("cuda"):
       torch.cuda.set_device(device)
@@ -94,14 +96,21 @@ class Worlds:
     starts = RecoveryStarts.load(train, robot, device)
     payload = checkpoint_on(checkpoint, robot, device)
     self.horizon = int(payload["episode_steps"]) + HOLD - STAND_STEPS
-    self.env = CleanFloorEnv(robot, starts, size, device, self.horizon, HOLD)
+    self.env = CleanFloorEnv(
+      robot, starts, size, device, self.horizon, HOLD, physics_timestep=physics_timestep
+    )
     self.actor = policy_from_checkpoint(payload, self.env, device)
     self.worlds = torch.arange(size, device=device)
 
   @torch.inference_mode()
-  def score(self, settings, ids):
+  def score(self, settings, ids, *, friction=None, step_limit=None, counters=False):
     env = self.env
+    if friction is not None:
+      model = env.robot.model
+      model.geom_friction[model.geom("floor").id, 0] = friction
     rows = torch.tensor(ids, device=env.device).repeat(len(settings))
+    if len(rows) != env.num_envs:
+      raise ValueError("Expected one candidate/start per world")
     obs, _ = env.reset(self.worlds, rows)
     ctl = CleanSettler(env, [s for s in settings for _ in ids])
     monitor = CleanMonitor(ctl.first)
@@ -110,7 +119,7 @@ class Worlds:
     variation = torch.zeros_like(rows, dtype=torch.float32)
     duration = torch.zeros_like(rows)
     active = torch.ones_like(rows, dtype=torch.bool)
-    for step in range(1, self.horizon + 1):
+    for step in range(1, min(step_limit or self.horizon, self.horizon) + 1):
       before = ctl.previous
       act = ctl.action(self.actor.deterministic(obs))
       variation += active * (ctl.previous - before).square().mean(1)
@@ -135,20 +144,40 @@ class Worlds:
       active = valid & (best < HOLD)
       if step % 40 == 0 and not active.any().item():
         break
+    unused = step - duration
+    tally = dict(
+      worlds=env.num_envs,
+      control_ticks=step,
+      simulated=step * env.num_envs,
+      useful=int(duration.sum().item()),
+      after_fail=int(unused[best < HOLD].sum().item()),
+      after_pass=int(unused[best == HOLD].sum().item()),
+    )
+    if counters:
+      return tally
     shape = (len(settings), len(ids))
     return (
       best.reshape(shape).tolist(),
       (variation / duration.clamp_min(1)).reshape(shape).tolist(),
+      tally,
     )
 
 
-def initialize(device, train, checkpoint, size):
+def initialize(device, train, checkpoint, size, physics_timestep=0.002):
   global worlds
-  worlds = Worlds(device, train, checkpoint, size)
+  worlds = Worlds(device, train, checkpoint, size, physics_timestep)
 
 
-def simulate(settings, ids):
-  return worlds.score(settings, ids)
+def simulate(settings, ids, frictions=(None,)):
+  results = [worlds.score(settings, ids, friction=mu) for mu in frictions]
+  return (
+    np.min([r[0] for r in results], axis=0),
+    np.mean([r[1] for r in results], axis=0),
+    {
+      key: sum(r[2][key] for r in results)
+      for key in ("simulated", "useful", "after_fail", "after_pass")
+    },
+  )
 
 
 def ranking(score, changes, labels):
@@ -172,7 +201,17 @@ def optimize(args, work, train, checkpoint, base, deadline):
   training = [np.flatnonzero(labels == label) for label in FLOOR_CLASSES]
   if min(map(len, training)) < args.per_class:
     raise ValueError("Training bank has too few independent falls in a pose class")
-  per_gpu = args.candidates // len(devices)
+  lanes = len(devices) // 2 if args.robust and args.device == "cuda" else len(devices)
+  per_gpu = args.candidates // lanes
+  steps = PHYSICS_STEPS if args.robust else PHYSICS_STEPS[:1]
+  frictions = FRICTIONS if args.robust else (None,)
+  slots = [
+    (device, dt)
+    for j, dt in enumerate(steps)
+    for device in (
+      devices[j * lanes : (j + 1) * lanes] if args.device == "cuda" else devices
+    )
+  ]
   statefile = work / "search-state.json"
   state = (
     read(statefile)
@@ -191,10 +230,10 @@ def optimize(args, work, train, checkpoint, base, deadline):
           1,
           mp_context=mp.get_context("spawn"),
           initializer=initialize,
-          initargs=(device, train, checkpoint, per_gpu * 6 * args.per_class),
+          initargs=(device, train, checkpoint, per_gpu * 6 * args.per_class, dt),
         )
       )
-      for device in devices
+      for device, dt in slots
     ]
     while (not args.max_rounds or gen < args.max_rounds) and (
       gen == 0 or time.monotonic() + state.get("last_seconds", 0) < cutoff
@@ -208,22 +247,37 @@ def optimize(args, work, train, checkpoint, base, deadline):
         rng, args.candidates, base, [CleanSettings(**s) for s in state["parents"]]
       )
       jobs = [
-        pool.submit(simulate, pop[i * per_gpu : (i + 1) * per_gpu], ids)
+        pool.submit(
+          simulate,
+          pop[(i % lanes) * per_gpu : ((i % lanes) + 1) * per_gpu],
+          ids,
+          frictions,
+        )
         for i, pool in enumerate(pools)
       ]
       results = [job.result() for job in jobs]
-      scores = [
-        ranking(length, variation, labels[ids])
-        for lengths, smooth in results
-        for length, variation in zip(lengths, smooth, strict=True)
-      ]
+      scores = []
+      for i in range(lanes):
+        group = results[i::lanes]
+        lengths = np.min([r[0] for r in group], axis=0)
+        smooth = np.mean([r[1] for r in group], axis=0)
+        scores.extend(
+          ranking(length, variation, labels[ids])
+          for length, variation in zip(lengths, smooth, strict=True)
+        )
       order = sorted(range(len(pop)), key=scores.__getitem__, reverse=True)
       parents = list(dict.fromkeys(pop[i] for i in order))[
         : max(2, min(8, args.candidates // 4))
       ]
       gen += 1
       duration = time.monotonic() - clock
+      totals = {
+        key: sum(result[2][key] for result in results)
+        for key in ("simulated", "useful", "after_fail", "after_pass")
+      }
       state.update(
+        step_counts=totals,
+        effective_steps_per_s=totals["useful"] / duration,
         rounds=gen,
         parents=[asdict(p) for p in parents],
         recent=([asdict(parents[0])] + state["recent"])[:8],
@@ -232,7 +286,7 @@ def optimize(args, work, train, checkpoint, base, deadline):
       )
       save_json(statefile, state)
       print(
-        f"{len(devices)} 设备搜索轮 {gen}  共 {len(pop) * len(ids)} 条轨迹  本轮干净率 {scores[order[0]][0]:.1%}  原控制器 {scores[0][0]:.1%}  用时 {duration:.0f}s",
+        f"{len(devices)} 设备搜索轮 {gen}  共 {len(pop) * len(ids) * len(steps) * len(frictions)} 条轨迹  本轮干净率 {scores[order[0]][0]:.1%}  原控制器 {scores[0][0]:.1%}  有效步/秒 {totals['useful'] / duration:.0f}  用时 {duration:.0f}s",
         flush=True,
       )
       if args.max_rounds and gen >= args.max_rounds:
@@ -247,6 +301,8 @@ def optimize(args, work, train, checkpoint, base, deadline):
 @dataclass
 class NativeConfig(Config):
   settings: dict | None = None
+  physics_timestep: float = 0.002
+  friction: float | None = None
 
 
 def native_rows(cfg, indices, examples):
@@ -256,7 +312,9 @@ def native_rows(cfg, indices, examples):
     indices,
     set(indices),
     lambda c, e, m, meter: partial(NativeCleanController, e, m, settings),
-    env_class=CleanFloorEnv,
+    env_class=partial(
+      CleanFloorEnv, physics_timestep=cfg.physics_timestep, friction=cfg.friction
+    ),
   )
 
 
@@ -264,8 +322,11 @@ def assess(work, name, cfg, settings, traces=False):
   path = work / (name + ".json")
   if path.exists():
     cached = read(path)
-    if cached["settings"] != asdict(settings) or cached["heldout_sha256"] != digest(
-      cfg.starts
+    if (
+      cached["settings"] != asdict(settings)
+      or cached["heldout_sha256"] != digest(cfg.starts)
+      or cached.get("physics_timestep_s", 0.002) != cfg.physics_timestep
+      or cached.get("floor_friction") != cfg.friction
     ):
       raise ValueError(f"Cached report does not match this evaluation: {path}")
     return cached
@@ -281,6 +342,9 @@ def assess(work, name, cfg, settings, traces=False):
     native_rows,
     experiment=dict(
       controller="clean_settler",
+      physics_timestep_s=cfg.physics_timestep,
+      motor_period_s=0.002,
+      floor_friction=cfg.friction,
       settings=asdict(settings),
       sustained_joint_speed_limit_rad_s=FAST_JOINT,
       quiet_joint_speed_limit_rad_s=QUIET_JOINT,
@@ -288,6 +352,84 @@ def assess(work, name, cfg, settings, traces=False):
   )
   os.replace(conf.output, path)
   return result
+
+
+def assess_conditions(work, name, cfg, settings, robust, traces=False):
+  if not robust:
+    return assess(work, name, cfg, settings, traces)
+  reports = []
+  for dt in PHYSICS_STEPS:
+    for mu in FRICTIONS:
+      tag = f"{name}-dt{round(dt * 1000)}-mu{round(mu * 10)}"
+      condition = replace(cfg, physics_timestep=dt, friction=mu)
+      reports.append(
+        assess(work, tag, condition, settings, traces=traces and not reports)
+      )
+  result = intersect_conditions(reports)
+  save_json(work / (name + ".json"), result)
+  return result
+
+
+def intersect_conditions(reports):
+  # Preserve a nominal trace for replay; give credit only if this exact start passed every domain.
+  from supermimic.recovery_fall_eval import aggregate
+
+  reference = reports[0]
+  if any(
+    r["heldout_sha256"] != reference["heldout_sha256"]
+    or r["settings"] != reference["settings"]
+    or r["checkpoint_sha256"] != reference["checkpoint_sha256"]
+    for r in reports
+  ):
+    raise ValueError("Robustness reports refer to different inputs")
+  rows = []
+  for group in zip(*(r["episodes"] for r in reports), strict=True):
+    row = group[0].copy()
+    if any(
+      (g["start_index"], g["pose_class"]) != (row["start_index"], row["pose_class"])
+      for g in group
+    ):
+      raise ValueError("Unpaired robustness tests")
+    row["nominal_stand_passed"] = row["stand_passed"]
+    row["stand_passed"] = all(g["stand_passed"] for g in group)
+    row["failed_conditions"] = [
+      dict(
+        timestep_s=r["physics_timestep_s"],
+        friction=r["floor_friction"],
+        reason=g["failure"],
+      )
+      for r, g in zip(reports, group, strict=True)
+      if not g["stand_passed"]
+    ]
+    if not row["stand_passed"]:
+      row["stand_confirmed_step"] = None
+    row["failure"] = next((g["failure"] for g in group if not g["stand_passed"]), None)
+    row["longest_strict_stand_steps"] = min(
+      g["longest_strict_stand_steps"] for g in group
+    )
+    rows.append(row)
+  per_pose = {
+    label: aggregate([r for r in rows if r["pose_class"] == label])
+    for label in reference["per_pose_class"]
+  }
+  summary = aggregate(rows)
+  return dict(
+    reference,
+    episodes=rows,
+    stand_passed=summary["stand_passed"],
+    success_rate=summary["success_rate"],
+    per_pose_class=per_pose,
+    acceptance="same_start_passes_all_conditions",
+    trace_condition="nominal",
+    conditions=[
+      dict(
+        timestep=r["physics_timestep_s"],
+        friction=r["floor_friction"],
+        passed=r["stand_passed"],
+      )
+      for r in reports
+    ],
+  )
 
 
 def prepare(work, src, train, args):
@@ -310,13 +452,11 @@ def prepare(work, src, train, args):
     seen.update(keys)
 
 
-def campaign(args):
-  src = args.source_run.resolve()
-  work = args.run_dir.resolve()
+def source_inputs(src):
   archive = read(src / "test.json")
   chosen = read(src / "selected-controller.json")
   if (
-    chosen["controller"] != "adaptive_settle"
+    chosen["controller"] not in ("adaptive_settle", "clean_settler")
     or chosen["settings"] != archive["settings"]
     or not archive["checked_pose_overlap"]
   ):
@@ -334,6 +474,13 @@ def campaign(args):
     or digest(src / "test.npz") != archive["heldout_sha256"]
   ):
     raise ValueError("Source artifacts do not match the previous evaluation")
+  return base, train, checkpoint
+
+
+def campaign(args):
+  src = args.source_run.resolve()
+  work = args.run_dir.resolve()
+  base, train, checkpoint = source_inputs(src)
   recipe = dict(
     version=1,
     source=str(src),
@@ -344,7 +491,9 @@ def campaign(args):
     train_sha256=digest(train),
     required_stand_steps=HOLD,
     parameters={
-      k: v for k, v in vars(args).items() if k not in ("source_run", "run_dir")
+      k: v
+      for k, v in vars(args).items()
+      if k not in ("source_run", "run_dir") and (k != "robust" or v)
     },
   )
   rec = work / "recipe.json"
@@ -379,7 +528,7 @@ def campaign(args):
     winner = base
     best = None
     for i, s in enumerate(candidates):
-      result = assess(work, f"validation-{i:02d}", cfg, s)
+      result = assess_conditions(work, f"validation-{i:02d}", cfg, s, args.robust)
       if best is None or merit(result) > best:
         best = merit(result)
         winner = s
@@ -391,22 +540,30 @@ def campaign(args):
         train_bank=str(train),
         controller="clean_settler",
         validation_clean_passed=best[0],
+        acceptance="same_start_passes_all_conditions" if args.robust else "nominal",
       ),
     )
   winner = CleanSettings(**read(selected)["settings"])
   cfg = replace(cfg, starts=work / "test.npz")
-  reference = assess(work, "test-incumbent", cfg, base, traces=(winner == base))
+  reference = assess_conditions(
+    work, "test-incumbent", cfg, base, args.robust, traces=(winner == base)
+  )
   if winner == base:
     final = reference
     save_json(work / "test.json", final)
   else:
-    final = assess(work, "test", cfg, winner, traces=True)
+    final = assess_conditions(work, "test", cfg, winner, args.robust, traces=True)
   pair = paired(reference, final)
   save_json(work / "paired-clean-test.json", pair)
   archive_path = work / "clean-traces.zip"
   with ZipFile(archive_path.with_suffix(".partial"), "w", allowZip64=True) as z:
     z.write(work / "test.json", "test.json")
     z.write(selected, selected.name)
+    if args.robust:
+      for report in sorted(
+        work.glob(("test-incumbent" if winner == base else "test") + "-dt*-mu*.json")
+      ):
+        z.write(report, "conditions/" + report.name)
     manifest = []
     clips = {}
     for row in final["episodes"]:
@@ -449,9 +606,16 @@ def main():
   p.add_argument("--validation-per-class", type=int, default=12)
   p.add_argument("--test-per-class", type=int, default=32)
   p.add_argument("--candidates", type=int, default=128)
-  p.add_argument("--seed", type=int, default=3197281)
+  p.add_argument("--seed", type=int)
+  p.add_argument(
+    "--robust",
+    action="store_true",
+    help="Score the same pose under two integration steps and three frictions, with fixed 500 Hz motor PD.",
+  )
   p.add_argument("--max-rounds", type=int, default=0)
   a = p.parse_args()
+  if a.seed is None:
+    a.seed = 4628123 if a.robust else 3197281
   if (
     not np.isfinite(a.hours)
     or min(a.hours, a.workers, a.per_class, a.validation_per_class, a.test_per_class)

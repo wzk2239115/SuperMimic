@@ -103,6 +103,7 @@ class Q1Simulator:
     physics_timestep: float | None = None,
     capture_reset: bool = False,
     cpu_sim_workers: int = 1,
+    motor_period: float | None = None,
   ):
     if cpu_sim_workers < 1:
       raise ValueError("CPU simulation workers must be positive")
@@ -127,6 +128,23 @@ class Q1Simulator:
     self.substeps = round(self.dt / robot.model.opt.timestep)
     if not np.isclose(self.substeps * robot.model.opt.timestep, self.dt):
       raise ValueError("The XML timestep must divide the 50 Hz control period")
+    self.motor_period = (
+      robot.model.opt.timestep if motor_period is None else motor_period
+    )
+    if not np.isfinite(self.motor_period) or not 0 < self.motor_period <= self.dt:
+      raise ValueError("Invalid motor update period")
+    self.physics_per_motor = round(self.motor_period / robot.model.opt.timestep)
+    if (
+      self.physics_per_motor < 1
+      or self.substeps % self.physics_per_motor
+      or not np.isclose(
+        self.physics_per_motor * robot.model.opt.timestep,
+        self.motor_period,
+        rtol=0,
+        atol=1e-10,
+      )
+    ):
+      raise ValueError("Motor updates must align with physics and policy ticks")
     self.context = nominal_context(self.layout, num_envs, device)
     self.startup_context = self.context.clone()
     self.startup_sampled = torch.zeros(num_envs, dtype=torch.bool, device=device)
@@ -397,9 +415,7 @@ class Q1Simulator:
     target = zero + self.action_scale * actions
     previous = zero + self.action_scale * self.last_action
     if self.robot.modeled_action_delay:
-      delay = (
-        (self.context[:, layout.delay_s] / self.robot.model.opt.timestep).round().long()
-      )
+      delay = (self.context[:, layout.delay_s] / self.motor_period).round().long()
     else:
       delay = torch.zeros(self.num_envs, 1, dtype=torch.long, device=self.device)
     index = self.robot.actuator_qindex
@@ -407,8 +423,8 @@ class Q1Simulator:
       self._reclaim_cuda_cache()
       with self._stream():
         ctrl = wp.to_torch(self.warp_data.ctrl)
-        for substep in range(self.substeps):
-          applied = torch.where(substep >= delay, target, previous)
+        for motor_tick in range(self.substeps // self.physics_per_motor):
+          applied = torch.where(motor_tick >= delay, target, previous)
           torque = kp * (applied - self.qpos[:, 7:29]) - kd * self.qvel[:, 6:]
           if self.use_tn:
             lower, upper = torque_speed_limits(
@@ -422,18 +438,19 @@ class Q1Simulator:
           ctrl.copy_(
             motor.clamp(self.robot.ctrl_limits[:, 0], self.robot.ctrl_limits[:, 1])
           )
-          if self._step_graph is None:
-            # Warm kernels once before capturing; capture itself does not step.
-            mw.step(self.warp_model, self.warp_data)
-            capture_stream = wp.Stream(self.device)
-            with wp.ScopedStream(capture_stream):
-              with wp.ScopedCapture(
-                device=self.device, stream=capture_stream
-              ) as capture:
-                mw.step(self.warp_model, self.warp_data)
-            self._step_graph = capture.graph
-          else:
-            wp.capture_launch(self._step_graph)
+          for _ in range(self.physics_per_motor):
+            if self._step_graph is None:
+              # Warm kernels once before capturing; capture itself does not step.
+              mw.step(self.warp_model, self.warp_data)
+              capture_stream = wp.Stream(self.device)
+              with wp.ScopedStream(capture_stream):
+                with wp.ScopedCapture(
+                  device=self.device, stream=capture_stream
+                ) as capture:
+                  mw.step(self.warp_model, self.warp_data)
+              self._step_graph = capture.graph
+            else:
+              wp.capture_launch(self._step_graph)
     else:
       target_np, previous_np = target.numpy(), previous.numpy()
       kp_np, kd_np = kp.numpy(), kd.numpy()
@@ -445,8 +462,8 @@ class Q1Simulator:
 
       def step_world(i: int) -> None:
         m, d = self.cpu_models[i], self.cpu_data[i]
-        for substep in range(self.substeps):
-          applied = target_np[i] if substep >= delay_np[i, 0] else previous_np[i]
+        for motor_tick in range(self.substeps // self.physics_per_motor):
+          applied = target_np[i] if motor_tick >= delay_np[i, 0] else previous_np[i]
           torque = kp_np[i] * (applied - d.qpos[7:]) - kd_np[i] * d.qvel[6:]
           if self.use_tn:
             upper = np.clip(peaks - slope * (d.qvel[6:] - knees), 0, peaks)
@@ -457,7 +474,8 @@ class Q1Simulator:
             m.actuator_ctrlrange[:, 0],
             m.actuator_ctrlrange[:, 1],
           )
-          mujoco.mj_step(m, d)
+          for _ in range(self.physics_per_motor):
+            mujoco.mj_step(m, d)
 
       if self.cpu_executor is None:
         for i in range(self.num_envs):
