@@ -32,12 +32,12 @@ def save_json(path, value):
   os.replace(f.name, path)
 
 
-def generate_bank(xml, path, count, seed):
+def generate_bank(xml, path, count, seed, *, progress=False):
   from generate_q1_random_falls import generate
 
   with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
     partial = Path(tmp) / path.name
-    generate(xml, partial, count, seed, max(3000, count * 200))
+    generate(xml, partial, count, seed, max(3000, count * 200), progress=progress)
     os.replace(partial, path)
 
 

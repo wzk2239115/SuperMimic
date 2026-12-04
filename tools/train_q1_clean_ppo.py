@@ -64,7 +64,8 @@ def fixed_banks(work, source_run, source, counts):
   ):
     bank = work / f"{split}.npz"
     if not bank.exists():
-      generate_bank(XML, bank, n, seed)
+      print(f"正在生成 {bank.name}，共 {6 * n} 个固定姿态。", flush=True)
+      generate_bank(XML, bank, n, seed, progress=True)
     keys = pose_keys(bank)
     with np.load(bank, allow_pickle=False) as data:
       if Counter(data["pose_class"].tolist()) != dict.fromkeys(FLOOR_CLASSES, n):
@@ -256,6 +257,7 @@ def campaign(args):
   work.mkdir(parents=True, exist_ok=True)
   args.run_dir = work
   source = read(args.source_run / "recipe.json")
+  print("正在核对起始 checkpoint 和训练姿态库。", flush=True)
   parent, train = Path(source["checkpoint"]), Path(source["train"])
   if (
     digest(parent) != source["checkpoint_sha256"]

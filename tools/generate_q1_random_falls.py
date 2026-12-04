@@ -206,7 +206,9 @@ class FallSampler:
     return False
 
 
-def generate(xml: Path, output: Path, per_mode: int, seed: int, attempts: int) -> None:
+def generate(
+  xml: Path, output: Path, per_mode: int, seed: int, attempts: int, *, progress=False
+) -> None:
   robot = Q1Robot(xml)
   sampler = FallSampler(robot)
   falls: list[Fall] = []
@@ -235,6 +237,11 @@ def generate(xml: Path, output: Path, per_mode: int, seed: int, attempts: int) -
         f"within {attempts} attempts"
       )
     falls.extend(accepted)
+    if progress:
+      print(
+        f"{output.name} 已生成 {len(falls)}/{len(MODES) * per_mode}，{mode} 已完成。",
+        flush=True,
+      )
 
   qpos = np.stack([fall.qpos for fall in falls])
   qvel = np.stack([fall.qvel for fall in falls])
