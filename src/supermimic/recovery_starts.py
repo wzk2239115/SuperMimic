@@ -10,6 +10,10 @@ from torch import Tensor
 from supermimic.robot import Q1Robot, quat_apply
 
 
+class RecoveryAssetMismatch(ValueError):
+  """The pose bank and freshly loaded model have different asset fingerprints."""
+
+
 @dataclass(frozen=True)
 class RecoveryStarts:
   states: Tensor
@@ -24,7 +28,9 @@ class RecoveryStarts:
       if str(archive["robot_name"].item()) != "q1_v3":
         raise ValueError(f"{path}: expected Q1 recovery states")
       if str(archive["asset_sha256"].item()) != robot.asset_sha256:
-        raise ValueError(f"{path}: recovery state model assets do not match the XML")
+        raise RecoveryAssetMismatch(
+          f"{path}: recovery state model assets do not match the XML"
+        )
       if str(archive["root_quat_order"].item()) != "wxyz":
         raise ValueError(f"{path}: expected WXYZ root quaternions")
       if tuple(archive["robot_joint_names"].tolist()) != robot.joint_names:

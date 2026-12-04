@@ -38,6 +38,7 @@ from search_q1_clean_8gpu import (
 from supermimic.recovery_clean import NativeCleanPolicy
 from supermimic.recovery_deep_teacher import STAND_STEPS
 from supermimic.recovery_fall_eval import evaluate_rows
+from supermimic.recovery_starts import RecoveryAssetMismatch
 
 
 def policy_rows(cfg, indices, examples):
@@ -50,6 +51,17 @@ def policy_rows(cfg, indices, examples):
       CleanFloorEnv, physics_timestep=cfg.physics_timestep, friction=cfg.friction
     ),
   )
+
+
+def checked_native_rows(cfg, indices):
+  evaluate = native_rows if cfg.settings is not None else policy_rows
+  try:
+    return evaluate(cfg, indices, set())
+  except RecoveryAssetMismatch:
+    # Re-load the native model once. Both attempts must pass the original
+    # fingerprint check before simulating even the first pose.
+    print(f"重新读取仿真模型并核对资产指纹：{cfg.starts}", flush=True)
+    return evaluate(cfg, indices, set())
 
 
 def fixed_banks(work, source_run, source, counts):
@@ -96,7 +108,6 @@ def assess(work, split, label, checkpoint, settings, recipe, pool, workers):
   with np.load(bank, allow_pickle=False) as data:
     n = len(data["pose_class"])
   indices = list(range(n))
-  fn = native_rows if settings is not None else policy_rows
   cfg = NativeConfig(
     XML, bank, checkpoint, path, required_stand_steps=HOLD, settings=settings
   )
@@ -106,7 +117,8 @@ def assess(work, split, label, checkpoint, settings, recipe, pool, workers):
     for mu in FRICTIONS:
       condition = replace(cfg, physics_timestep=dt, friction=mu)
       jobs[dt, mu] = [
-        pool.submit(fn, condition, indices[i::splits], set()) for i in range(splits)
+        pool.submit(checked_native_rows, condition, indices[i::splits])
+        for i in range(splits)
       ]
   conditions = []
   for (dt, mu), tasks in jobs.items():
@@ -245,11 +257,16 @@ def learner(args, recipe, previous):
   ]
   if previous:
     command.extend(["--resume", str(previous)])
-  print(f"PPO 剩余训练预算 {remaining} 秒，日志 {attempt / 'learner.log'}", flush=True)
   with (attempt / "learner.log").open("ab") as log:
-    return subprocess.Popen(
+    process = subprocess.Popen(
       command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True
     )
+  print(
+    f"已启动 torchrun PID {process.pid}，配置 {args.ranks} 个 {args.device} 进程，"
+    f"训练预算剩余 {remaining} 秒。训练日志 {attempt / 'learner.log'}",
+    flush=True,
+  )
+  return process
 
 
 def campaign(args):
@@ -274,9 +291,6 @@ def campaign(args):
   else:
     settings = source["base"]
     settings_source = str((args.source_run / "recipe.json").resolve())
-  banks = fixed_banks(
-    work, args.source_run, source, (args.dev_per_class, args.test_per_class)
-  )
   recipe = dict(
     checkpoint=str(parent),
     checkpoint_sha256=source["checkpoint_sha256"],
@@ -284,23 +298,35 @@ def campaign(args):
     train_sha256=source["train_sha256"],
     incumbent=settings,
     incumbent_source=settings_source,
-    banks=banks,
     ranks=args.ranks,
     num_envs=args.num_envs,
     hours=args.hours,
     device=args.device,
   )
   manifest = work / "recipe.json"
-  if manifest.exists() and read(manifest) != recipe:
+  prior = read(manifest) if manifest.exists() else None
+  if prior is not None and {k: v for k, v in prior.items() if k != "banks"} != recipe:
     raise ValueError("Run directory already contains a different experiment")
-  save_json(manifest, recipe)
+  if prior is None:
+    save_json(manifest, recipe)
   final = work / "paired-clean-test.json"
-  if final.exists():
-    print(final, flush=True)
-    return
   saved = snapshots(work)
-  process = learner(args, recipe, saved[-1] if saved else None)
+  process = None
+  if not final.exists():
+    process = learner(args, recipe, saved[-1] if saved else None)
   try:
+    # The learner reads only the archived train bank. CPU preparation of held-out
+    # poses can run independently, before native scoring starts.
+    banks = fixed_banks(
+      work, args.source_run, source, (args.dev_per_class, args.test_per_class)
+    )
+    if prior is not None and "banks" in prior and prior["banks"] != banks:
+      raise ValueError("The fixed evaluation bank differs from the original experiment")
+    recipe["banks"] = banks
+    save_json(manifest, recipe)
+    if final.exists():
+      print(final, flush=True)
+      return
     with ProcessPoolExecutor(args.workers, mp_context=mp.get_context("spawn")) as pool:
       evaluate = partial(assess, work, recipe=recipe, pool=pool, workers=args.workers)
       base = evaluate("development", "parent-policy", parent, None)

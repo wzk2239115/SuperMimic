@@ -785,6 +785,19 @@ def train_group(
     group.sum_(success)
     group.sum_(completed)
     group.sum_(reward)
+    devices = None
+    if cfg.clean_parent and update == first_update:
+      actor_device = next(model.actor.parameters()).device
+      devices = group.objects(
+        dict(
+          rank=group.rank,
+          actor=str(actor_device),
+          physics=str(env.simulator.qpos.device),
+          name=torch.cuda.get_device_name(actor_device)
+          if actor_device.type == "cuda"
+          else actor_device.type,
+        )
+      )
     elapsed = time.monotonic() - begin
     stop_now = group.any(
       stop.requested
@@ -819,6 +832,8 @@ def train_group(
           "per_pose_class": pose_counts(success, completed, starts.labels),
           **stats,
         }
+        if devices is not None:
+          metrics["devices_after_ppo_update"] = devices
         with (cfg.output_dir / "metrics.jsonl").open("a") as stream:
           stream.write(json.dumps(metrics) + "\n")
         print(json.dumps(metrics), flush=True)
